@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>moths</title>
+<link rel="stylesheet" href="../lab.css">
+<canvas id="view" aria-label="Moths gathering around a lamp and settling into a word"></canvas>
+<input id="word" class="sr" aria-label="Word for the moths" maxlength="14" spellcheck="false" autocomplete="off">
+<p class="note">you are the lamp. move and they follow, hold still and they settle. type a word.</p>
+<script type="module">
+import { context, program, buffer, attribute, run, calm } from "../gl.js";
+
+const view = document.getElementById("view"), word = document.getElementById("word");
+const gl = context(view, { alpha: false, antialias: true });
+const COUNT = 2600, FLOATS = 8;
+word.value = "hello";
+
+const wall = program(gl, "in vec2 p; out vec2 at; uniform vec2 size; void main(){ at = (p * .5 + .5) * size; at.y = size.y - at.y; gl_Position = vec4(p, 0, 1); }", `
+in vec2 at; out vec4 o; uniform vec3 lamp; uniform float glow;
+float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1)), f.x), f.y); }
+void main(){
+  float d = distance(at, lamp.xy) / lamp.z;
+  float plaster = .84 + .10 * noise(at * .012) + .07 * noise(at * .09) + .05 * noise(at * .7);
+  float pool = 1. / (1. + 5.5 * d * d) - .035;
+  vec3 c = vec3(.016, .030, .062) * plaster + vec3(.20, .27, .36) * pool * plaster * glow + vec3(.95, .50, .20) * exp(-d * 4.2) * plaster * .34 * glow;
+  c += vec3(1., .86, .62) * exp(-d * d * 900.) * 2.2 + vec3(1., .66, .3) * exp(-d * 11.) * .55 * glow;
+  c = 1. - exp(-c * 1.5);
+  o = vec4(c + (hash(at) - .5) / 160., 1);
+}`);
+
+// one moth: a hind and fore wing per side, plus a body. side is -1, 0 or 1
+const moth = program(gl, `
+in vec3 shape; in vec2 place; in vec4 pose; in vec2 look; uniform vec2 size; uniform vec3 lamp; uniform float shadow, unit;
+out vec2 wing; out vec3 light; out float side, kind, tone;
+void main(){
+  float fold = cos(pose.z);
+  vec2 p = vec2(shape.x * mix(1., fold, abs(shape.z)), shape.y) * pose.x * unit;
+  float c = cos(pose.y), s = sin(pose.y);
+  p = mat2(c, s, -s, c) * p;
+  vec2 at = place + p;
+  vec2 away = place - lamp.xy;
+  float far = length(away) / lamp.z;
+  if (shadow > .5) at += normalize(away + .01) * pose.w * (10. + 46. * far) + vec2(0, 3. + pose.w * 5.);
+  float pool = 1. / (1. + 5.5 * far * far) - .03;
+  float tilt = .62 + .5 * abs(fold) + .25 * shape.z * sin(pose.z) * sign(dot(vec2(c, s), -away) + .001);
+  light = vec3(.035, .05, .10) + vec3(1.30, 1.06, .82) * pool * tilt * 1.7;
+  wing = shape.xy; side = shape.z; kind = look.x; tone = look.y;
+  gl_Position = vec4(at / size * vec2(2, -2) + vec2(-1, 1), 0, 1);
+}`, `
+in vec2 wing; in vec3 light; in float side, kind, tone; out vec4 o; uniform float shadow;
+void main(){
+  if (shadow > .5) { o = vec4(.02, .012, .03, .34 * clamp(light.r * 1.6, 0., 1.)); return; }
+  // four species: ivory, luna, rose maple, tiger
+  vec3 dust = tone < .46 ? vec3(.97, .92, .82) : tone < .66 ? vec3(.66, .90, .72) : tone < .82 ? vec3(.98, .58, .62) : vec3(.96, .62, .24);
+  vec3 dark = tone < .46 ? vec3(.42, .30, .26) : tone < .66 ? vec3(.20, .42, .40) : tone < .82 ? vec3(.93, .80, .38) : vec3(.16, .09, .10), pale = vec3(1., .97, .90);
+  dust *= .86 + .28 * fract(tone * 37.);
+  vec2 w = vec2(abs(wing.x), wing.y);
+  float reach = length(w - vec2(0, -.05));
+  vec3 c = dust;
+  c = mix(c, dark, smoothstep(.02, .0, abs(reach - .52 - .035 * sin(w.y * 26.)) - .028));
+  c = mix(c, pale, smoothstep(.02, .0, abs(reach - .74 - .03 * sin(w.y * 22. + 1.)) - .022));
+  c = mix(c, dark, smoothstep(.86, 1.02, reach));
+  float eye = distance(w, kind < .5 ? vec2(.56, -.28) : vec2(.36, .34));
+  c = mix(c, dark, smoothstep(.15, .12, eye));
+  c = mix(c, kind < .5 ? pale : vec3(1., .52, .18), smoothstep(.095, .07, eye));
+  c = mix(c, dark, smoothstep(.045, .03, eye));
+  if (side == 0.) c = mix(dark, dust, .35 + .3 * sin(wing.y * 40.));
+  o = vec4(1. - exp(-c * light * 1.55), 1);
+}`);
+
+const shape = [];
+const fan = (points, side) => { for (let i = 1; i < points.length - 1; i++) for (const [x, y] of [points[0], points[i], points[i + 1]]) shape.push(x * (side || 1), y, side); };
+for (const side of [-1, 1]) {
+  fan([[.03, .02], [.12, .34], [.26, .62], [.44, .66], [.58, .46], [.56, .2], [.4, .02]], side);
+  fan([[.02, -.16], [.4, -.52], [.78, -.72], [.98, -.66], [.94, -.4], [.72, -.04], [.42, .14], [.04, .12]], side);
+}
+fan([[0, -.42], [.07, -.3], [.08, -.05], [.06, .3], [0, .5], [-.06, .3], [-.08, -.05], [-.07, -.3]], 0);
+fan([[0, -.34], [.2, -.62], [.04, -.34]], 0); fan([[0, -.34], [-.2, -.62], [-.04, -.34]], 0);
+
+const quad = buffer(gl, new Float32Array([-1, -1, 3, -1, -1, 3])), mesh = buffer(gl, new Float32Array(shape));
+const data = new Float32Array(COUNT * FLOATS), flock = buffer(gl, data, gl.DYNAMIC_DRAW);
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+let W, H, unit, clock = 0, still = 0, lastMove = -9, lit = 0;
+const lamp = { x: 0, y: 0, tx: 0, ty: 0, speed: 0 };
+const moths = Array.from({ length: COUNT }, () => ({ x: 0, y: 0, vx: 0, vy: 0, turn: Math.random() * 6.3, beat: Math.random() * 6.3, high: 1, home: null, resting: false, patience: Math.random(),
+  ring: 30 + 300 * Math.random() ** 1.5, spin: Math.random() < .62 ? 1 : -1, size: .75 + Math.random() * .6, kind: +(Math.random() < .45), tone: Math.random(), rest: (Math.random() - .5) * 1.3, wander: Math.random() * 99 }));
+
+function spell() {
+  const page = new OffscreenCanvas(Math.round(W), Math.round(H)), c = page.getContext("2d", { willReadFrequently: true });
+  const text = word.value.trim();
+  const homes = [];
+  if (text) {
+    let size = Math.min(H * .5, 420);
+    const face = (s) => `900 ${s}px "Arial Rounded MT Bold", "Arial Black", system-ui, sans-serif`;
+    c.font = face(size);
+    size *= Math.min(1, W * .84 / c.measureText(text).width);
+    c.font = face(size); c.textAlign = "center"; c.textBaseline = "middle";
+    c.fillText(text, W / 2, H * .48);
+    const ink = c.getImageData(0, 0, page.width, page.height).data, spots = [];
+    for (let y = 0; y < page.height; y += 2) for (let x = 0; x < page.width; x += 2) if (ink[(y * page.width + x) * 4 + 3] > 128) spots.push([x, y]);
+    const gap = Math.sqrt(spots.length * 4 / (COUNT * .9)), grid = new Set();     // even spacing, no piles
+    for (let i = spots.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [spots[i], spots[j]] = [spots[j], spots[i]]; }
+    for (const [x, y] of spots) {
+      const key = Math.floor(x / gap) + "," + Math.floor(y / gap);
+      if (grid.has(key)) continue;
+      grid.add(key); homes.push([x + Math.random() * 2, y + Math.random() * 2]);
+      if (homes.length === COUNT) break;
+    }
+  }
+  moths.forEach((m, i) => { m.home = homes[i] ?? null; m.resting = false; });
+}
+
+function resize() {
+  const ratio = Math.min(devicePixelRatio, 2);
+  W = innerWidth; H = innerHeight;
+  view.width = W * ratio; view.height = H * ratio;
+  unit = Math.max(7, Math.min(W, H * 1.5) / 88);
+  if (!clock) {
+    Object.assign(lamp, { x: W * .5, y: H * .45, tx: W * .5, ty: H * .45 });
+    for (const m of moths) { const a = Math.random() * 6.3, r = Math.max(W, H) * (.5 + Math.random() * .5); m.x = lamp.x + Math.cos(a) * r; m.y = lamp.y + Math.sin(a) * r; }
+  }
+  spell();
+}
+
+function step(dt) {
+  clock += dt;
+  lit = Math.min(1, lit + dt * .8);
+  if (clock - lastMove > 7 && !calm) {        // nobody here: the lamp drifts by itself, pausing to let them settle
+    const lap = clock % 15;
+    if (lap < 5) { lamp.tx = W * (.5 + .34 * Math.sin(lap * 1.9)); lamp.ty = H * (.46 + .22 * Math.sin(lap * 2.7)); }
+    else { lamp.tx = W * (.5 + .22 * Math.sin((lap - 5) * .5)); lamp.ty = H * .46; }
+  }
+  const px = lamp.x, py = lamp.y;
+  lamp.x += (lamp.tx - lamp.x) * Math.min(1, dt * 7);
+  lamp.y += (lamp.ty - lamp.y) * Math.min(1, dt * 7);
+  lamp.speed += (Math.hypot(lamp.x - px, lamp.y - py) / dt - lamp.speed) * .15;
+  still = lamp.speed < 190 ? still + dt : 0;
+  const scale = Math.min(W, H) / 760;
+
+  for (const m of moths) {
+    const dx = lamp.x - m.x, dy = lamp.y - m.y, d = Math.hypot(dx, dy) + .01;
+    if (m.resting && lamp.speed > 420 && d < 250 * scale) { m.resting = false; m.vx = -dx / d * 260; m.vy = -dy / d * 260 - 60; }
+    const settling = m.home && still > .5 + m.patience * 2.4;
+    if (m.resting) {
+      m.high += (0 - m.high) * .12;
+      m.beat += dt * (1 + m.patience);
+    } else {
+      let ax, ay;
+      if (settling) {
+        const hx = m.home[0] - m.x, hy = m.home[1] - m.y, h = Math.hypot(hx, hy);
+        const pace = Math.min(560, h * 3.4);
+        ax = (hx / (h + .01) * pace - m.vx) * 6; ay = (hy / (h + .01) * pace - m.vy) * 6;
+        const jitter = Math.min(1, h / 90) * 900;
+        ax += Math.sin(clock * 9 + m.wander) * jitter; ay += Math.cos(clock * 8 + m.wander * 1.7) * jitter;
+        if (h < 2.5) { m.resting = true; m.x = m.home[0]; m.y = m.home[1]; m.vx = m.vy = 0; continue; }
+        m.high += (Math.min(1, h / 160) - m.high) * .1;
+      } else {
+        const pull = (d - m.ring * scale) * 7;
+        ax = dx / d * pull - dy / d * m.spin * 620 + Math.sin(clock * 5.1 + m.wander) * 900;
+        ay = dy / d * pull + dx / d * m.spin * 620 + Math.cos(clock * 4.3 + m.wander * 2.1) * 900;
+        m.high += (1 - m.high) * .08;
+      }
+      m.vx = (m.vx + ax * dt) * .985; m.vy = (m.vy + ay * dt) * .985;
+      const v = Math.hypot(m.vx, m.vy), top = 640;
+      if (v > top) { m.vx *= top / v; m.vy *= top / v; }
+      m.x += m.vx * dt; m.y += m.vy * dt;
+      m.beat += dt * 34;
+    }
+    const aim = m.resting ? m.rest : Math.atan2(m.vx, -m.vy);
+    m.turn += Math.atan2(Math.sin(aim - m.turn), Math.cos(aim - m.turn)) * (m.resting ? .08 : .2);
+  }
+}
+
+function draw() {
+  gl.viewport(0, 0, view.width, view.height);
+  const reach = Math.max(W, H) * .62;
+  gl.useProgram(wall.id);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  attribute(gl, wall, "p", 2, 2, 0);
+  gl.uniform2f(wall.u.size, W, H);
+  gl.uniform3f(wall.u.lamp, lamp.x, lamp.y, reach);
+  gl.uniform1f(wall.u.glow, lit * (.97 + .03 * Math.sin(clock * 31) * Math.sin(clock * 7)));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  moths.forEach((m, i) => {
+    const flap = m.resting ? .16 + .12 * Math.sin(m.beat) + (Math.sin(m.beat * .37 + m.wander) > .985 ? .8 : 0) : 1.15 * Math.abs(Math.sin(m.beat));
+    data.set([m.x, m.y, m.size, m.turn, flap, m.high, m.kind, m.tone], i * FLOATS);
+  });
+  gl.useProgram(moth.id);
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh);
+  attribute(gl, moth, "shape", 3, 3, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, flock);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+  attribute(gl, moth, "place", 2, FLOATS, 0, 1);
+  attribute(gl, moth, "pose", 4, FLOATS, 2, 1);
+  attribute(gl, moth, "look", 2, FLOATS, 6, 1);
+  gl.uniform2f(moth.u.size, W, H);
+  gl.uniform3f(moth.u.lamp, lamp.x, lamp.y, reach);
+  gl.uniform1f(moth.u.unit, unit);
+  for (const shadow of [1, 0]) { gl.uniform1f(moth.u.shadow, shadow); gl.drawArraysInstanced(gl.TRIANGLES, 0, shape.length / 3, COUNT); }
+  for (const name of ["place", "pose", "look"]) gl.vertexAttribDivisor(moth.attrib(name), 0);
+}
+
+function move(x, y) { lamp.tx = x; lamp.ty = y; lastMove = clock; }
+view.addEventListener("pointermove", (e) => move(e.clientX, e.clientY));
+view.addEventListener("pointerdown", (e) => move(e.clientX, e.clientY));
+view.addEventListener("click", () => word.focus({ preventScroll: true }));     // after the press, or the browser takes focus back
+addEventListener("keydown", (e) => { if (e.key !== "Tab") word.focus({ preventScroll: true }); });
+word.addEventListener("focus", () => word.select(), { once: true });
+word.addEventListener("input", spell);
+addEventListener("resize", resize);
+window.move = move;
+window.write = (text) => { word.value = text; spell(); };
+resize();
+run(step, draw);
+</script>
+</html>

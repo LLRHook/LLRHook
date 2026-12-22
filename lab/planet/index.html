@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>small planet</title>
+<link rel="stylesheet" href="../lab.css">
+<style>
+#news { position: fixed; left: 24px; top: 20px; margin: 0; max-width: min(430px, calc(100vw - 48px)); font-size: 27px; line-height: 1.15; text-wrap: balance; text-shadow: 0 1px 10px #000; pointer-events: none; }
+#news small { display: block; font-size: 18px; color: #ffb52e; }
+</style>
+<canvas id="view" aria-label="A small planet with villages. Click it to drop a meteor."></canvas>
+<p id="news" aria-live="polite"></p>
+<p class="note">click to drop a meteor. drag to turn. they will rebuild.</p>
+<script type="module">
+import { context, program, buffer, attribute, run, calm } from "../gl.js";
+
+const view = document.getElementById("view"), news = document.getElementById("news");
+const gl = context(view, { alpha: false, antialias: true });
+let seed = 41;
+const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+const pick = (list) => list[Math.floor(rand() * list.length)];
+
+// ---- small vector kit
+const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const unit = (a) => scale(a, 1 / (Math.hypot(...a) || 1));
+const anywhere = () => { const z = rand() * 2 - 1, a = rand() * 6.283, r = Math.sqrt(1 - z * z); return [r * Math.cos(a), z, r * Math.sin(a)]; };
+
+// ---- land: value noise on the sphere
+const lattice = Array.from({ length: 4096 }, rand);
+const cell = (x, y, z) => lattice[((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) & 4095];
+function noise(x, y, z) {
+  const X = Math.floor(x), Y = Math.floor(y), Z = Math.floor(z), f = (t) => t * t * (3 - 2 * t), u = f(x - X), v = f(y - Y), w = f(z - Z);
+  const mix = (a, b, t) => a + (b - a) * t;
+  const face = (k) => mix(mix(cell(X, Y, Z + k), cell(X + 1, Y, Z + k), u), mix(cell(X, Y + 1, Z + k), cell(X + 1, Y + 1, Z + k), u), v);
+  return mix(face(0), face(1), w);
+}
+const fbm = (p, f) => { let s = 0, a = .5; for (let i = 0; i < 4; i++) { s += a * noise(p[0] * f + 31.7, p[1] * f + 11.3, p[2] * f + 47.1); f *= 2.07; a *= .5; } return s; };
+const craters = [];
+function height(p) {
+  const land = fbm(p, 1.7) - .475, ridge = 1 - Math.abs(fbm(p, 3.1) * 2 - .94);
+  let h = land > 0 ? .012 + land * .34 + Math.max(0, land - .06) * ridge ** 3 * .95 : land * .32;
+  for (const c of craters) {
+    const d = Math.acos(Math.min(1, dot(p, c.at))) / c.size;
+    if (d < 1.5) h += d < 1 ? -.055 * (1 - d * d) * c.size * 5 : .016 * (1 - Math.abs(d - 1.15) / .35) * (d < 1.5 ? 1 : 0);
+  }
+  return h;
+}
+
+// ---- a sphere of flat triangles
+function sphere(level) {
+  const g = (1 + Math.sqrt(5)) / 2;
+  const v = [[-1, g, 0], [1, g, 0], [-1, -g, 0], [1, -g, 0], [0, -1, g], [0, 1, g], [0, -1, -g], [0, 1, -g], [g, 0, -1], [g, 0, 1], [-g, 0, -1], [-g, 0, 1]].map(unit);
+  let faces = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]].map((f) => f.map((i) => v[i]));
+  for (; level; level--) faces = faces.flatMap(([a, b, c]) => { const ab = unit(add(a, b)), bc = unit(add(b, c)), ca = unit(add(c, a)); return [[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]; });
+  return faces;
+}
+const FACES = sphere(5), LAND = 10, land = new Float32Array(FACES.length * 3 * LAND);
+const jitter = new Map();
+const nudge = (p) => { const key = p.map((x) => x.toFixed(4)).join(); if (!jitter.has(key)) jitter.set(key, unit(add(p, anywhere(), .011))); return jitter.get(key); };
+const SPOTS = FACES.map((f) => f.map(nudge));
+
+function colour(p, h, steep) {
+  const cold = Math.abs(p[1]) + fbm(p, 5) * .22 + h * 1.1, wet = fbm([p[2], p[0], p[1]], 2.3), n = noise(p[0] * 40, p[1] * 40, p[2] * 40) * .07 - .035;
+  const scar = craters.some((c) => Math.acos(Math.min(1, dot(p, c.at))) < c.size * 1.3 && c.age < 34);
+  let c;
+  if (scar) c = h < -.012 ? [.42, .17, .10] : [.24, .19, .20];
+  else if (h < .003) c = cold > .99 ? [.86, .93, .98] : h < -.045 ? [.05, .24, .45] : h < -.018 ? [.07, .36, .56] : [.16, .58, .68];
+  else if (cold > .99) c = [.95, .97, 1];
+  else if (h < .022) c = [.95, .83, .56];
+  else if (h > .15 || steep > 1.25) c = h > .185 ? [.97, .98, 1] : [.52, .46, .48];
+  else if (wet > .53 && Math.abs(p[1]) < .5) c = [.91, .66, .33];
+  else c = wet < .43 ? [.20, .50, .30] : [.45, .70, .30];
+  return c.map((x) => x + n);
+}
+function sculpt(near) {
+  SPOTS.forEach((tri, i) => {
+    if (near && dot(tri[0], near.at) < Math.cos(near.size * 1.8)) return;
+    const hs = tri.map(height), sea = hs.map((h) => Math.max(h, 0));
+    const pts = tri.map((p, k) => scale(p, 1 + sea[k])), mid = unit(add(add(tri[0], tri[1]), tri[2]));
+    const normal = unit(cross(add(pts[1], pts[0], -1), add(pts[2], pts[0], -1)));
+    const h = (hs[0] + hs[1] + hs[2]) / 3, c = colour(mid, h, (1 - dot(normal, mid)) * 7);
+    pts.forEach((p, k) => land.set([...p, ...normal, ...c, h < .003 ? 1 : 0], (i * 3 + k) * LAND));
+  });
+}
+
+// ---- props: one mesh each, drawn many times
+const box = (w, h, d, y, c, k = 0) => { const q = (a, b, e, f, n) => [a, b, e, a, e, f].map((p) => [...p, ...n, ...c, k]).flat(); const [x, z, t] = [w / 2, d / 2, y + h];
+  return [...q([-x, y, z], [x, y, z], [x, t, z], [-x, t, z], [0, 0, 1]), ...q([x, y, -z], [-x, y, -z], [-x, t, -z], [x, t, -z], [0, 0, -1]), ...q([x, y, z], [x, y, -z], [x, t, -z], [x, t, z], [1, 0, 0]), ...q([-x, y, -z], [-x, y, z], [-x, t, z], [-x, t, -z], [-1, 0, 0]), ...q([-x, t, z], [x, t, z], [x, t, -z], [-x, t, -z], [0, 1, 0])]; };
+const cone = (r, y, t, n, c) => Array.from({ length: n }, (_, i) => { const a = i / n * 6.283, b = (i + 1) / n * 6.283, p = [[Math.cos(b) * r, y, Math.sin(b) * r], [Math.cos(a) * r, y, Math.sin(a) * r], [0, t, 0]]; const m = unit([Math.cos((a + b) / 2), r / (t - y), Math.sin((a + b) / 2)]); return p.map((v) => [...v, ...m, ...c, 0]).flat(); }).flat();
+const PROPS = {
+  house: { mesh: [...box(1, .8, 1, -.3, [1, 1, 1], 1), ...cone(.95, .5, 1.25, 4, [.85, .27, .2])], cap: 900 },
+  tower: { mesh: [...box(.8, 2.5, .8, -.3, [1, 1, 1], 1), ...cone(.72, 2.2, 3.3, 4, [.2, .3, .55])], cap: 120 },
+  tree: { mesh: [...box(.2, .6, .2, -.3, [.4, .27, .2]), ...cone(.62, .25, 1.35, 5, [1, 1, 1]), ...cone(.46, .85, 1.85, 5, [1, 1, 1])], cap: 2600 },
+  cloud: { mesh: sphere(1).flatMap((f) => { const n = unit(add(add(f[0], f[1]), f[2])); return f.flatMap((p) => [...p, ...n, 1, 1, 1, 0]); }), cap: 160 },
+};
+const PER = 12;
+for (const prop of Object.values(PROPS)) Object.assign(prop, { items: [], buf: buffer(gl, new Float32Array(prop.mesh)), at: buffer(gl, new Float32Array(prop.cap * PER), gl.DYNAMIC_DRAW), count: prop.mesh.length / LAND });
+
+const villages = [];
+const NAMES = ["osk", "little fen", "marrow", "tull", "candlewick", "low harbour", "pell", "upper pell", "brindle", "saltby", "hob", "nettle", "gannet", "thrum"];
+const free = (p, gap) => !villages.some((v) => v.homes.some((o) => dot(o.at, p) > Math.cos(gap)));
+function place(kind, at, size, tint) { const prop = PROPS[kind]; if (prop.items.length >= prop.cap) return null; const item = { at, size, tint, turn: rand() * 6.3, grown: 0, h: height(at) }; prop.items.push(item); return item; }
+function settle(quiet) {
+  for (let tries = 0; tries < 400; tries++) {
+    const at = anywhere(), h = height(at);
+    if (h < .02 || h > .10 || Math.abs(at[1]) > .72 || villages.some((v) => dot(v.at, at) > .90) || craters.some((c) => dot(c.at, at) > Math.cos(c.size * 1.6))) continue;
+    const used = new Set(villages.map((v) => v.name)), name = NAMES.find((n) => !used.has(n));
+    if (!name) return;
+    const v = { at, name, homes: [], clock: rand() * 3, tint: pick([[.98, .92, .80], [.96, .80, .70], [.86, .90, .95], [.98, .86, .55]]) };
+    villages.push(v);
+    build(v);
+    if (!quiet) say(`${v.name} was founded today. population: ${2 + Math.floor(rand() * 5)}, plus a goat.`);
+    return v;
+  }
+}
+function build(v) {
+  const spread = .03 + Math.sqrt(v.homes.length) * .024;
+  for (let tries = 0; tries < 24; tries++) {
+    const at = unit(add(v.at, anywhere(), spread)), h = height(at);
+    if (h < .012 || h > .14 || !free(at, .031)) continue;
+    PROPS.tree.items = PROPS.tree.items.filter((t) => dot(t.at, at) < Math.cos(.03));
+    const big = v.homes.length > 6 && v.homes.length % 9 === 0;
+    const item = place(big ? "tower" : "house", at, big ? .021 : .0175 + rand() * .006, v.tint);
+    if (item) v.homes.push(item);
+    return;
+  }
+}
+function plant(quiet) {
+  const at = anywhere(), h = height(at);
+  if (h < .022 || h > .15 || Math.abs(at[1]) > .86 || fbm([at[2], at[0], at[1]], 2.3) > .50 || !free(at, .034)) return;
+  const g = .8 + rand() * .4, item = place("tree", at, .017 + rand() * .013, Math.abs(at[1]) > .62 ? [.30 * g, .52 * g, .46 * g] : [.18 * g, .56 * g, .28 * g]);
+  if (item && quiet) item.grown = 1;
+}
+
+// ---- things that happen
+let day = 41, clock = 0, hush = 0, sun = 0, dawn = 0;
+function say(text) { news.innerHTML = ""; news.append(Object.assign(document.createElement("small"), { textContent: `day ${day}` }), text); hush = 7; }
+const SMALL_NEWS = [
+  (a, b) => `${a} and ${b} are not speaking. it is about a goat.`,
+  (a) => `${a} has invented the ladder. there is concern.`,
+  (a, b) => `${a} claims to have seen ${b} from a tall tree. ${b} denies this.`,
+  (a) => `${a} held a vote on whether the sun will return. it passed.`,
+  (a) => `someone in ${a} looked up for too long and is now a philosopher.`,
+  (a, b) => `${a} sent ${b} a cake. ${b} is suspicious of the cake.`,
+  (a) => `a cloud stopped over ${a}. they have named it Greg.`,
+];
+let meteor = null, flash = 0;
+const debris = [];
+function drop(at) { if (!meteor) meteor = { at, from: unit(add(at, anywhere(), .7)), t: 0 }; }
+function land_(at) {
+  const size = .125 + rand() * .04, c = { at, size, age: 0 }, wet = height(at) < 0;
+  flash = 1;
+  const lost = villages.filter((v) => { v.homes = v.homes.filter((o) => dot(o.at, at) < Math.cos(size * 1.25)); return !v.homes.length; });
+  const hurt = villages.find((v) => !lost.includes(v) && dot(v.at, at) > Math.cos(size * 2.2));
+  for (const kind of ["house", "tower", "tree"]) PROPS[kind].items = PROPS[kind].items.filter((o) => dot(o.at, at) < Math.cos(size * 1.25));
+  lost.forEach((v) => villages.splice(villages.indexOf(v), 1));
+  if (!wet) { craters.push(c); if (craters.length > 9) craters.shift(); sculpt(c); upload(); }
+  for (let i = 0; i < 70; i++) { const out = unit(add(at, anywhere(), .9)); debris.push({ p: scale(at, 1.03), v: scale(out, .25 + rand() * .55), life: 1 + rand(), size: .006 + rand() * .012 }); }
+  const watcher = pick(villages)?.name ?? "nobody";
+  say(wet ? `something fell in the sea. ${watcher} has started worshipping the wave.`
+    : lost.length ? `${lost[0].name} is gone. ${watcher} blames ${watcher === "osk" ? "marrow" : "osk"}.`
+    : hurt ? `a star fell beside ${hurt.name}. they are charging admission.` : `a star fell in the wild. ${watcher} saw it and has started a religion.`);
+}
+
+for (let i = 0; i < 9; i++) settle(true);
+for (const v of villages) for (let i = 0; i < 10 + rand() * 24; i++) build(v);
+for (const kind of ["house", "tower"]) PROPS[kind].items.forEach((o) => { o.grown = 1; });
+for (let i = 0; i < 9000; i++) plant(true);
+for (let i = 0; i < 17; i++) { const at = anywhere(), puffs = 3 + Math.floor(rand() * 5); for (let k = 0; k < puffs; k++) PROPS.cloud.items.push({ at: unit(add(at, anywhere(), .10)), size: .030 + rand() * .042, tint: [1, 1, 1], turn: 0, grown: 1, h: .23 + rand() * .02 }); }
+
+// ---- drawing
+const LIGHT = `
+vec3 lit(vec3 c, vec3 n, vec3 up, vec3 sun){
+  float day = smoothstep(-.16, .22, dot(up, sun)), d = max(dot(n, sun), 0.);
+  vec3 warm = mix(vec3(1.5, .62, .30), vec3(1.22, 1.12, .98), smoothstep(-.05, .45, dot(up, sun)));
+  return c * (vec3(.045, .06, .13) + vec3(.22, .29, .42) * day * (.6 + .4 * dot(n, up)) + warm * d * day);
+}`;
+const ground = program(gl, `in vec3 pos, nor, col; in float sea; uniform mat4 cam; uniform vec3 sun; uniform float time; out vec3 n, c, up; out float w;
+void main(){ up = normalize(pos); n = nor; c = col; w = sea; gl_Position = cam * vec4(pos * (1. + sea * .0022 * sin(time * 1.3 + pos.x * 34. + pos.z * 29.)), 1); }`, `
+in vec3 n, c, up; in float w; out vec4 o; uniform vec3 sun, eye; uniform float flash;
+${LIGHT}
+void main(){ vec3 N = normalize(n), v = normalize(eye - up), h = normalize(v + sun);
+  vec3 k = lit(c, N, up, sun) + w * vec3(1., .85, .6) * pow(max(dot(N, h), 0.), 60.) * .7 * smoothstep(0., .2, dot(up, sun));
+  float rim = pow(1. - max(dot(up, v), 0.), 3.); k += vec3(.25, .5, .95) * rim * .75 * smoothstep(-.25, .3, dot(up, sun));
+  o = vec4(pow(1. - exp(-k * 1.55 - flash * .25), vec3(.90)), 1); }`);
+const things = program(gl, `in vec3 pos, nor, col; in float win; in vec3 at; in vec4 pose; in vec3 tint; in float lamp; uniform mat4 cam; out vec3 n, c, up, local; out float w, l;
+void main(){ up = normalize(at); vec3 a = normalize(cross(up, abs(up.y) > .9 ? vec3(1, 0, 0) : vec3(0, 1, 0))), b = cross(a, up);
+  float s = sin(pose.x), k = cos(pose.x); mat3 m = mat3(a * k + b * s, up, b * k - a * s);
+  n = m * nor; c = col == vec3(1) ? tint : col; w = win; l = lamp; local = pos;
+  gl_Position = cam * vec4(at * pose.z + m * (pos * vec3(1, pose.w, 1)) * pose.y, 1); }`, `
+in vec3 n, c, up, local; in float w, l; out vec4 o; uniform vec3 sun; uniform float flash;
+${LIGHT}
+void main(){ vec3 k = lit(c, normalize(n), up, sun);
+  float night = 1. - smoothstep(-.10, .12, dot(up, sun)), y = fract(local.y * 1.25 + .1);
+  if (w > .5 && abs(n.x) + abs(n.y) + abs(n.z) > 0. && local.y > -.1) k += night * l * vec3(1.9, 1.05, .32) * step(.25, y) * step(y, .8);
+  o = vec4(pow(1. - exp(-k * 1.55 - flash * .25), vec3(.90)), 1); }`);
+const sky = program(gl, "in vec2 p; out vec2 q; void main(){ q = p; gl_Position = vec4(p, .9999, 1); }", `
+in vec2 q; out vec4 o; uniform vec2 size, mid; uniform vec3 sunView; uniform float radius, time, flash;
+float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+void main(){ vec2 px = (q * .5 + .5) * size, g = floor(px / 26.), f = fract(px / 26.) - .5; float h = hash(g);
+  vec3 c = mix(vec3(.030, .024, .062), vec3(.012, .012, .030), length(q) * .7);
+  if (h > .80) c += vec3(1., .93, .82) * smoothstep(.075, .0, length(f - (vec2(hash(g + 3.), hash(g + 7.)) - .5) * .8)) * (h - .78) * 4. * (.75 + .25 * sin(time * 2. + h * 90.));
+  vec2 d = (px - mid) / radius; float r = length(d);
+  float halo = exp(-max(r - 1., 0.) * 9.) * smoothstep(-1.1, .9, dot(d / max(r, .001), sunView.xy) + sunView.z * .5);
+  c += vec3(.20, .46, 1.) * halo * .75; o = vec4(1. - exp(-c * 1.5 - flash * .5), 1); }`);
+const glow = program(gl, "in vec3 pos; in float size, heat; uniform mat4 cam; uniform float px; out float k; void main(){ k = heat; gl_Position = cam * vec4(pos, 1); gl_PointSize = size * px / gl_Position.w; }",
+  "in float k; out vec4 o; void main(){ float d = length(gl_PointCoord - .5) * 2.; float a = exp(-d * d * 4.) - .02; o = vec4(mix(vec3(1., .30, .05), vec3(1., .92, .7), k * exp(-d * d * 6.)) * max(a, 0.) * k, 1); }");
+
+const landBuf = buffer(gl, land, gl.DYNAMIC_DRAW), quad = buffer(gl, new Float32Array([-1, -1, 3, -1, -1, 3])), dots = buffer(gl, new Float32Array(400 * 5), gl.DYNAMIC_DRAW);
+const upload = () => { gl.bindBuffer(gl.ARRAY_BUFFER, landBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, land); };
+sculpt(); upload();
+gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE);
+
+let yaw = .4, pitch = .32, push = 0, eye, cam, W, H, mid, radius;
+function camera() {
+  const ratio = Math.min(devicePixelRatio, 2);
+  if (view.width !== Math.round(innerWidth * ratio) || view.height !== Math.round(innerHeight * ratio)) { view.width = Math.round(innerWidth * ratio); view.height = Math.round(innerHeight * ratio); }
+  W = view.width; H = view.height;
+  const lens = 2.6, away = 4.0 * Math.max(1, 1.02 / (W / H));
+  eye = scale([Math.cos(pitch) * Math.sin(yaw), Math.sin(pitch), Math.cos(pitch) * Math.cos(yaw)], away);
+  const z = unit(eye), x = unit(cross([0, 1, 0], z)), y = cross(z, x), a = W / H, n = .5, f = 20;
+  const V = [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, 0, 0, -away, 1];
+  const P = [lens / a, 0, 0, 0, 0, lens, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0];
+  cam = { x, y, z, away, lens, a, m: new Float32Array(16) };
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) cam.m[c * 4 + r] += P[k * 4 + r] * V[c * 4 + k];
+  mid = [W / 2, H / 2]; radius = lens * H / 2 / Math.sqrt(away * away - 1);
+}
+function under(x, y) {                       // where on the planet is this pixel
+  const u = (x / innerWidth * 2 - 1) * cam.a / cam.lens, v = (1 - y / innerHeight * 2) / cam.lens;
+  const d = unit(add(add(scale(cam.z, -1), cam.x, u), cam.y, v)), b = dot(eye, d), q = b * b - (dot(eye, eye) - 1.06);
+  return q < 0 ? null : unit(add(eye, d, -b - Math.sqrt(q)));
+}
+
+function step(dt) {
+  clock += dt; hush -= dt;
+  sun += dt * .075;
+  day = 41 + Math.floor((sun - dawn) / 6.283);
+  if (hush < -3 && villages.length > 1) { const a = pick(villages).name; let b = a; while (b === a) b = pick(villages).name; say(pick(SMALL_NEWS)(a, b)); }
+  yaw += dt * (calm ? 0 : .045) + push * dt; push *= .95;
+  flash *= .9;
+  for (const v of villages) if ((v.clock -= dt) < 0) { v.clock = 2.5 + rand() * 6; if (v.homes.length < 46) build(v); }
+  if (villages.length < 11 && rand() < dt * .10) settle(hush > 0);
+  if (rand() < dt * 6 && PROPS.tree.items.length < 1900) plant();
+  for (const prop of Object.values(PROPS)) for (const o of prop.items) o.grown = Math.min(1, o.grown + dt * 1.4);
+  for (const o of PROPS.cloud.items) { const a = dt * .022, [x, y, z] = o.at; o.at = [x * Math.cos(a) + z * Math.sin(a), y, z * Math.cos(a) - x * Math.sin(a)]; }
+  for (const c of craters) { const was = c.age; c.age += dt; if (was < 34 && c.age >= 34) { sculpt(c); upload(); } }
+  for (const d of debris) { d.life -= dt; d.p = add(d.p, d.v, dt); d.v = add(d.v, unit(d.p), -.85 * dt); }
+  for (let i = debris.length; i--;) if (debris[i].life < 0 || dot(debris[i].p, debris[i].p) < 1) debris.splice(i, 1);
+  if (meteor && (meteor.t += dt * .85) >= 1) { const { at } = meteor; meteor = null; land_(at); }
+}
+
+function draw() {
+  camera();
+  const sunAt = unit([Math.sin(sun), .28, Math.cos(sun)]);
+  gl.viewport(0, 0, W, H);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(sky.id); gl.bindBuffer(gl.ARRAY_BUFFER, quad); attribute(gl, sky, "p", 2, 2, 0);
+  gl.depthMask(false);
+  gl.uniform2f(sky.u.size, W, H); gl.uniform2f(sky.u.mid, ...mid); gl.uniform1f(sky.u.radius, radius); gl.uniform1f(sky.u.time, clock); gl.uniform1f(sky.u.flash, flash);
+  gl.uniform3f(sky.u.sunView, dot(sunAt, cam.x), dot(sunAt, cam.y), dot(sunAt, cam.z));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.depthMask(true);
+
+  const common = (prog) => { gl.useProgram(prog.id); gl.uniformMatrix4fv(prog.u.cam, false, cam.m); gl.uniform3f(prog.u.sun, ...sunAt); gl.uniform1f(prog.u.flash, flash); };
+  common(ground); gl.uniform3f(ground.u.eye, ...eye); gl.uniform1f(ground.u.time, clock);
+  gl.bindBuffer(gl.ARRAY_BUFFER, landBuf);
+  attribute(gl, ground, "pos", 3, LAND, 0); attribute(gl, ground, "nor", 3, LAND, 3); attribute(gl, ground, "col", 3, LAND, 6); attribute(gl, ground, "sea", 1, LAND, 9);
+  gl.drawArrays(gl.TRIANGLES, 0, FACES.length * 3);
+
+  common(things);
+  for (const [kind, prop] of Object.entries(PROPS)) {
+    const list = new Float32Array(prop.items.length * PER);
+    prop.items.forEach((o, i) => { const pop = o.grown < 1 ? Math.sin(o.grown * 1.9) * 1.06 : 1; list.set([...o.at, o.turn, o.size * pop, 1 + o.h, kind === "cloud" ? .62 : 1, ...o.tint, .55 + (i * 7 % 10) / 10, 0], i * PER); });
+    gl.bindBuffer(gl.ARRAY_BUFFER, prop.buf);
+    attribute(gl, things, "pos", 3, LAND, 0); attribute(gl, things, "nor", 3, LAND, 3); attribute(gl, things, "col", 3, LAND, 6); attribute(gl, things, "win", 1, LAND, 9);
+    gl.bindBuffer(gl.ARRAY_BUFFER, prop.at); gl.bufferSubData(gl.ARRAY_BUFFER, 0, list);
+    attribute(gl, things, "at", 3, PER, 0, 1); attribute(gl, things, "pose", 4, PER, 3, 1); attribute(gl, things, "tint", 3, PER, 7, 1); attribute(gl, things, "lamp", 1, PER, 10, 1);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, prop.count, prop.items.length);
+  }
+  for (const name of ["at", "pose", "tint", "lamp"]) { const a = things.attrib(name); if (a >= 0) gl.vertexAttribDivisor(a, 0); }
+
+  const bright = debris.map((d) => [...d.p, d.size * 4, Math.min(1, d.life)]);
+  if (meteor) for (let i = 0; i < 46; i++) { const t = Math.max(0, meteor.t - i * .009), far = 1.02 + (1 - t) * 2.3, p = unit(add(scale(meteor.at, t), meteor.from, 1 - t)); bright.push([...scale(p, far), .15 * (1 - i / 50), 1 - i / 48]); }
+  if (bright.length) {
+    gl.useProgram(glow.id); gl.uniformMatrix4fv(glow.u.cam, false, cam.m); gl.uniform1f(glow.u.px, H * cam.lens / 2);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dots); gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(bright.slice(0, 400).flat()));
+    attribute(gl, glow, "pos", 3, 5, 0); attribute(gl, glow, "size", 1, 5, 3); attribute(gl, glow, "heat", 1, 5, 4);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.depthMask(false);
+    gl.drawArrays(gl.POINTS, 0, Math.min(400, bright.length));
+    gl.depthMask(true); gl.disable(gl.BLEND);
+  }
+}
+
+let hold = null;
+view.addEventListener("pointerdown", (e) => { hold = { x: e.clientX, y: e.clientY, far: 0 }; view.setPointerCapture(e.pointerId); });
+view.addEventListener("pointermove", (e) => { if (!hold) return; const dx = e.clientX - hold.x, dy = e.clientY - hold.y; hold.far += Math.hypot(dx, dy); yaw -= dx * .005; push = -dx * .12; pitch = Math.max(-1.2, Math.min(1.2, pitch + dy * .005)); hold.x = e.clientX; hold.y = e.clientY; });
+view.addEventListener("pointerup", (e) => { if (hold && hold.far < 6) { const at = under(e.clientX, e.clientY); if (at) drop(at); } hold = null; });
+window.meteorAt = (x, y) => { const at = under(x, y); if (at) drop(at); };
+yaw = Math.atan2(villages[0].at[0], villages[0].at[2]) - .25; pitch = Math.max(-.5, Math.min(.6, Math.asin(villages[0].at[1]) + .1));   // open on a village
+sun = dawn = yaw + 1.05;
+camera();
+say(`${villages.length} villages, no wars, one goat. a good start.`);
+run(step, draw);
+</script>
+</html>
