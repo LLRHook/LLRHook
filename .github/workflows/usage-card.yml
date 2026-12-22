@@ -1,11 +1,11 @@
 name: usage card
 on:
-  schedule:
-    - cron: "15 9 * * *"
   push:
+    branches: [master]
     paths:
-      - data/usage.json
+      - data/usage/**
       - scripts/usage_card.py
+      - scripts/glyphs.json
   workflow_dispatch:
 permissions:
   contents: write
@@ -17,16 +17,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: master
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - run: python scripts/usage_card.py render
-      - name: Commit rendered cards
+      - run: python scripts/usage_card.py
+      - name: Commit the card
         run: |
           if [ -n "$(git status --porcelain assets)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898475+github-actions[bot]@users.noreply.github.com"
             git add assets
             git commit -m "Render usage card"
+            git pull --rebase --quiet
             git push
           fi

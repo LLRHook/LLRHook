@@ -23,7 +23,7 @@ i build stuff. sometimes it works. [victorivanov.engineer](https://victorivanov.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/usage-dark.svg">
-  <img alt="AI coding token usage, last 30 days" src="assets/usage-light.svg">
+  <img alt="AI coding tokens used in the last 30 days, drawn as a book of burnt matches" src="assets/usage-light.svg">
 </picture>
 
-<sub>Exported daily from my machine, rendered by GitHub Actions.</sub>
+<sub>One match is one day. The further it burned, the more tokens I used. Counted across my machines, updated weekly.</sub>

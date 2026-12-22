@@ -1,359 +1,145 @@
 #!/usr/bin/env python3
-"""Export local usage logs and render GitHub profile SVG cards."""
+"""Draw the last 30 days of token usage as a book of matches, one match per day.
+
+Reads every machine's ledger in data/usage/ and writes assets/usage-{dark,light}.svg.
+"""
 
 import argparse
-import hashlib
 import json
 import math
-import os
-from datetime import date, datetime, time, timedelta
+import random
+from collections import Counter
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple
-from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
-
-class Record(NamedTuple):
-    ts_ms: int
-    provider: str
-    model: str
-    session: str
-    input: int
-    cache_read: int
-    cache_write: int
-    output: int
-
-    @property
-    def tokens(self) -> int:
-        return self.input + self.cache_read + self.cache_write + self.output
+REPO = Path(__file__).resolve().parent.parent
+GLYPHS = json.loads((Path(__file__).resolve().parent / "glyphs.json").read_text(encoding="utf-8"))
+DAYS, W, H = 30, 840, 500
+TOOLS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Gemini"}
+THEMES = {
+    "dark": {"ink": "#f3ede4", "soft": "#a59d95", "char": "#3b3533", "edge": "#6a5d57", "shade": "#000000"},
+    "light": {"ink": "#1f1a1c", "soft": "#6b6260", "char": "#2a2423", "edge": "#5d504a", "shade": "#c9beb2"},
+}
+TINT = {"claude": "#f0632d", "codex": "#2f6fe0", "antigravity": "#17996b"}
 
 
-def parse_claude(root: Path, since_ms: int) -> list[Record]:
-    records: dict[str, Record] = {}
-    root = root.expanduser().resolve()
-    if os.name == "nt":
-        root = Path("\\\\?\\" + str(root))
-    for path in sorted(root.rglob("*.jsonl")):
-        if path.stat().st_mtime * 1000 < since_ms:
-            continue
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                try:
-                    event = json.loads(line)
-                    message = event["message"]
-                    usage = message["usage"]
-                    model = message["model"]
-                    if not usage or not model or model == "<synthetic>":
-                        continue
-                    ts_ms = int(datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp() * 1000)
-                    key = f'{message["id"]}:{event.get("requestId", "")}'
-                    records[key] = Record(
-                        ts_ms, "claude", model, event["sessionId"],
-                        int(usage.get("input_tokens", 0)),
-                        int(usage.get("cache_read_input_tokens", 0)),
-                        int(usage.get("cache_creation_input_tokens", 0)),
-                        int(usage.get("output_tokens", 0)),
-                    )
-                except (ValueError, TypeError, KeyError, AttributeError):
-                    continue
-    return [rec for rec in records.values() if rec.ts_ms >= since_ms]
+def words(value, face, size, x, y, fill, anchor="start", track=0.0):
+    k, chars = size / 1000, [GLYPHS[face][c] for c in str(value)]
+    width = sum(advance * k + track for advance, _ in chars) - track
+    x -= {"start": 0, "middle": width / 2, "end": width}[anchor]
+    out = []
+    for advance, path in chars:
+        if path:
+            out.append(f'<path transform="translate({x:.1f} {y:.1f}) scale({k:.4f})" d="{path}"/>')
+        x += advance * k + track
+    return f'<g fill="{fill}">{"".join(out)}</g>'
 
 
-def parse_codex(root: Path, since_ms: int) -> list[Record]:
-    records = []
-    root = root.expanduser().resolve()
-    if os.name == "nt":
-        root = Path("\\\\?\\" + str(root))
-    for path in sorted(root.rglob("*.jsonl")):
-        if path.stat().st_mtime * 1000 < since_ms:
-            continue
-        session = ""
-        model = None
-        previous_total = None
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                try:
-                    event = json.loads(line)
-                    payload = event["payload"]
-                    if event["type"] == "session_meta":
-                        session = session or payload["id"]  # forks append the parent's meta
-                    elif event["type"] == "turn_context":
-                        model = payload.get("model")
-                    elif event["type"] == "event_msg" and payload.get("type") == "token_count":
-                        info = payload.get("info")
-                        if info is None:
-                            continue
-                        total = info["total_token_usage"]["total_tokens"]
-                        duplicate = total == previous_total
-                        previous_total = total
-                        if duplicate or not model:
-                            continue
-                        usage = info["last_token_usage"]
-                        cached = int(usage.get("cached_input_tokens", 0))
-                        write = int(usage.get("cache_write_input_tokens", 0))
-                        ts_ms = int(datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp() * 1000)
-                        if ts_ms >= since_ms:
-                            records.append(Record(
-                                ts_ms, "codex", model, session,
-                                max(0, int(usage.get("input_tokens", 0)) - cached - write),
-                                cached, write, int(usage.get("output_tokens", 0)),
-                            ))
-                except (ValueError, TypeError, KeyError, AttributeError):
-                    continue
-    return records
-
-
-def load_rates(rates_path: Path) -> dict[str, dict]:
-    with rates_path.open(encoding="utf-8") as stream:
-        return json.load(stream)["document"]
-
-
-def record_cost(rec: Record, rates: dict) -> float:
-    rate = rates.get(rec.model) or {}
-    return float(
-        rec.input * (rate.get("input_cost_per_token") or 0)
-        + rec.cache_read * (rate.get("cache_read_input_token_cost") or 0)
-        + rec.cache_write * (rate.get("cache_creation_input_token_cost") or 0)
-        + rec.output * (rate.get("output_cost_per_token") or 0)
-    )
-
-
-def summarize(rows: list[list], start: date, days: int) -> dict:
-    rows = [row for row in rows if start <= date.fromisoformat(row[0]) < start + timedelta(days=days)]
-    providers: dict[str, dict] = {}
-    models: dict[tuple[str, str], dict] = {}
-    daily: dict[str, list[int]] = {}
-    total = sum(sum(row[4:8]) for row in rows)
-    names = {"claude": "Claude Code", "codex": "Codex"}
-    for row in rows:
-        day, provider_key, model_name, session = row[:4]
-        tokens, cost = sum(row[4:8]), row[8]
-        provider = providers.setdefault(provider_key, {
-            "name": names.get(provider_key, provider_key.title()),
-            "key": provider_key, "tokens": 0, "sessions": set(),
-            "cost": 0.0, "share": 0.0,
-        })
-        provider["tokens"] += tokens
-        provider["sessions"].add(session)
-        provider["cost"] += cost
-        model = models.setdefault((provider_key, model_name), {
-            "name": model_name, "provider": provider_key,
-            "tokens": 0, "cost": 0.0, "share": 0.0,
-        })
-        model["tokens"] += tokens
-        model["cost"] += cost
-        buckets = daily.setdefault(provider_key, [0] * days)
-        buckets[(date.fromisoformat(day) - start).days] += tokens
-    for provider in providers.values():
-        provider["sessions"] = len(provider["sessions"])
-        provider["share"] = provider["tokens"] / total * 100 if total else 0.0
-    for model in models.values():
-        model["share"] = model["tokens"] / total * 100 if total else 0.0
-    return {
-        "start": start, "end": start + timedelta(days=days - 1),
-        "tokens": total, "sessions": len({row[3] for row in rows}),
-        "cost": sum(provider["cost"] for provider in providers.values()),
-        "cached": sum(row[5] for row in rows),
-        "uncached": sum(row[4] + row[6] for row in rows),
-        "output": sum(row[7] for row in rows),
-        "providers": sorted(providers.values(), key=lambda p: p["tokens"], reverse=True),
-        "models": sorted(models.values(), key=lambda m: m["tokens"], reverse=True),
-        "daily": daily,
-    }
-
-
-def fmt_tokens(n: int) -> str:
-    for divisor, suffix in ((10**9, "B"), (10**6, "M"), (10**3, "K")):
-        if abs(n) >= divisor:
-            value = float(f"{n / divisor:.3g}")
-            return f"{value:g}{suffix}"
+def short(n):
+    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= size:
+            return f"{float(f'{n / size:.3g}'):g}{unit}"
     return str(n)
 
 
-def fmt_cost(x: float) -> str:
-    return f"${x:,.2f}"
+def load(folder, start, end):
+    days, tools, models, cost = Counter(), Counter(), Counter(), 0.0
+    ledgers = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(folder.glob("*.json"))]
+    for ledger in ledgers:
+        for day, tool, model, *counts, usd in ledger["rows"]:
+            if start <= date.fromisoformat(day) <= end:
+                n = sum(counts)
+                days[day] += n
+                tools[tool] += n
+                models[(tool, model)] += n
+                cost += usd
+    updated = max(datetime.fromisoformat(ledger["updated"]) for ledger in ledgers).date()
+    return {"days": [days[(start + timedelta(days=i)).isoformat()] for i in range(DAYS)], "tools": tools,
+            "models": models, "cost": cost, "total": sum(days.values()), "machines": len(ledgers),
+            "start": start, "end": end, "updated": updated}
 
 
-def render_svg(s: dict, theme: str, updated: date) -> str:
-    palettes = {
-        "light": ("#ffffff", "#d0d7de", "#1f2328", "#59636e", "#eaeef2"),
-        "dark": ("#0d1117", "#30363d", "#e6edf3", "#9198a1", "#21262d"),
-    }
-    bg, border, foreground, muted, grid = palettes[theme]
-    models = s["models"][:6]
-    height = 418 + len(models) * 28
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="840" height="{height}" viewBox="0 0 840 {height}">',
-        f'<rect x="0.5" y="0.5" width="839" height="{height - 1}" rx="10" fill="{bg}" stroke="{border}"/>',
-        '<g font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">',
-    ]
+def draw(s, theme):
+    c, out = THEMES[theme], []
+    peak = max(s["days"]) or 1
+    left, step, foot, tall = 50, 25.4, 376, 208
+    day_name = lambda d: f"{d:%b} {d.day}".lower()
 
-    def text(x: float, y: float, value: object, size: int = 12,
-             color: str = foreground, weight: int = 400, anchor: str = "start") -> None:
-        parts.append(f'<text x="{x:g}" y="{y:g}" font-size="{size}" '
-                     f'fill="{color}" font-weight="{weight}" text-anchor="{anchor}">'
-                     f'{escape(str(value))}</text>')
+    out.append(words(short(s["total"]), "big", 74, 24, 82, c["ink"]))
+    out.append(words("tokens burned in 30 days", "bold", 23, 27, 114, c["ink"]))
+    facts = [(f"${s['cost']:,.0f}", "at API prices"), (short(peak), f"hottest day, {day_name(s['start'] + timedelta(days=s['days'].index(peak)))}")]
+    for i, (value, label) in enumerate(facts):
+        x = 816 - (len(facts) - 1 - i) * 168
+        out.append(words(value, "bold", 34, x, 62, c["ink"], "end"))
+        out.append(words(label, "text", 17, x, 86, c["soft"], "end"))
 
-    def color(provider: str) -> str:
-        return foreground if provider == "codex" else "#D97757" if provider == "claude" else "#8250df"
+    for i, tokens in enumerate(s["days"]):
+        rng = random.Random((s["start"] + timedelta(days=i)).toordinal())   # a day keeps its shape
+        x, burned = left + i * step, tokens / peak
+        lean = rng.uniform(-1.4, 1.4)
+        keep = tall * (1 - burned * .93)
+        top = foot - keep
+        stick = [f'<g transform="rotate({lean:.2f} {x:.1f} {foot})">']
+        if tokens < peak * .004:      # untouched
+            top = foot - tall
+            stick.append(f'<rect x="{x - 5.5:.1f}" y="{top:.1f}" width="11" height="{tall + 14}" fill="#e2b678"/><rect x="{x - 5.5:.1f}" y="{top:.1f}" width="4" height="{tall + 14}" fill="#f4d6a2"/>'
+                         f'<rect x="{x - 8:.1f}" y="{top - 9:.1f}" width="16" height="27" rx="7.5" fill="#dc2a2e"/><rect x="{x - 4.8:.1f}" y="{top - 5:.1f}" width="4" height="13" rx="2" fill="#ff8c84"/>')
+        else:
+            length = max(foot - tall - 6 - top, -tall - 6)
+            curl = rng.choice((-1, 1)) * min(15, 4 + burned * 15) * rng.uniform(.7, 1.1)
+            tip = (x + curl, top + length * rng.uniform(.88, 1))
+            bend = f'M{x:.1f} {top + 3:.1f}C{x - curl * .5:.1f} {top + length * .35:.1f} {x + curl * 1.3:.1f} {top + length * .6:.1f} {tip[0]:.1f} {tip[1]:.1f}'
+            stick.append(f'<path d="{bend}" stroke="{c["char"]}" stroke-width="7.5" stroke-linecap="round" fill="none"/>'
+                         f'<path d="{bend}" stroke="{c["edge"]}" stroke-width="1.5" stroke-linecap="round" fill="none" transform="translate(-1.6 0)"/>'
+                         f'<ellipse cx="{tip[0]:.1f}" cy="{tip[1]:.1f}" rx="6" ry="8" fill="{c["char"]}"/>'
+                         f'<rect x="{x - 5.5:.1f}" y="{top:.1f}" width="11" height="{keep + 14:.1f}" fill="#e2b678"/><rect x="{x - 5.5:.1f}" y="{top:.1f}" width="4" height="{keep + 14:.1f}" fill="#f4d6a2"/>'
+                         f'<path d="M{x - 5.5:.1f} {top + 15:.1f}V{top - 2:.1f}q3-5 5.5-2t5.5 0V{top + 10:.1f}q-3 7-5.5 2t-5.5 3Z" fill="{c["char"]}"/>'
+                         f'<path class="e" style="animation-delay:-{rng.uniform(0, 3):.1f}s" d="M{x - 5:.1f} {top + 14:.1f}q3-6 5.5-2t5-2" stroke="#ff5a1a" stroke-width="2.6" fill="none"/>')
+        stick.append("</g>")
+        if i == DAYS - 1 and tokens >= peak * .004:     # today is still burning
+            stick.append(f'<g transform="translate({x:.1f} {top + 6:.1f}) scale(.42)"><g class="k"><path fill="#ff6a1f" d="M0 14C-30 10-32-24-16-52-8-68 2-82 0-108 22-84 36-46 28-14 24 4 12 14 0 14Z"/>'
+                         '<path fill="#ffb52e" d="M0 12C-20 8-22-16-11-38-4-50 2-60 2-78 16-58 24-32 19-10 16 4 9 12 0 12Z"/><path fill="#fff3c4" d="M0 10C-11 7-12-8-6-22-2-30 1-36 2-46 9-34 13-20 10-6 8 4 5 10 0 10Z"/></g></g>')
+        out.append("".join(stick))
 
-    def dot(x: float, y: float, provider: str) -> None:
-        parts.append(f'<circle cx="{x:g}" cy="{y:g}" r="4" fill="{color(provider)}"/>')
+    out.append(f'<rect x="24" y="{foot}" width="792" height="50" rx="4" fill="#e23a2e"/><rect x="24" y="{foot}" width="792" height="6" fill="#ff7463"/><rect x="24" y="{foot + 41}" width="792" height="9" rx="4" fill="#b5251f"/>')
+    for x in (300, 540):
+        out.append(f'<rect x="{x - 17}" y="{foot + 11}" width="34" height="5" rx="2.5" fill="#8d1b17"/><rect x="{x - 17}" y="{foot + 9}" width="34" height="5" rx="2.5" fill="#e9e4e0"/>')
+    for i in range(1, DAYS, 7):
+        out.append(words(day_name(s["start"] + timedelta(days=i)), "bold", 17, left + i * step, foot + 33, "#fff4e6", "middle"))
 
-    def separator(y: int) -> None:
-        parts.append(f'<path d="M24 {y}H816" stroke="{grid}"/>')
+    x, total = 24.0, sum(s["tools"].values()) or 1
+    for tool, n in s["tools"].most_common():
+        width = 792 * n / total
+        out.append(f'<rect x="{x:.1f}" y="446" width="{max(width - 3, 1):.1f}" height="9" fill="{TINT.get(tool, c["soft"])}"/>')
+        x += width
+    x = 24.0
+    for tool, n in s["tools"].most_common():
+        name, share = TOOLS.get(tool, tool), f"{n / total * 100:.0f}%" if n / total >= .01 else "<1%"
+        out.append(f'<rect x="{x:.1f}" y="470" width="11" height="11" fill="{TINT.get(tool, c["soft"])}"/>' + words(f"{name} {share}", "bold", 18, x + 18, 482, c["ink"]))
+        x += 36 + sum(GLYPHS["bold"][ch][0] for ch in f"{name} {share}") * .018
+    (_, model), n = s["models"].most_common(1)[0]
+    out.append(words(f"mostly {model}, {short(n)}", "text", 18, 816, 482, c["soft"], "end"))
 
-    start, end = s["start"], s["end"]
-    days = (end - start).days + 1
-    date_range = f'{start:%b} {start.day} – {end:%b} {end.day}, {end.year} · last {days} days'
-    text(24, 34, "Tokens burned", 15, weight=600)
-    text(816, 34, date_range, 12, muted, anchor="end")
-    text(24, 91, fmt_tokens(s["tokens"]), 40, weight=700)
-    text(24, 113, f'{s["sessions"]:,} sessions', 12, muted)
-    for index, provider in enumerate(s["providers"][:3]):
-        y = 149 + index * 52
-        dot(28, y - 4, provider["key"])
-        parts.append(f'<text y="{y}" font-size="14" fill="{foreground}">'
-                     f'<tspan x="40">{escape(provider["name"])}</tspan>'
-                     f'<tspan dx="8" font-size="11" fill="{muted}">'
-                     f'{provider["sessions"]:,} sessions</tspan></text>')
-        text(300, y, fmt_tokens(provider["tokens"]), 14, weight=600, anchor="end")
-        text(40, y + 19, f'{provider["share"]:.1f}% of tokens · {fmt_cost(provider["cost"])}', 12, muted)
-
-    text(330, 72, "Daily processed tokens", 13, weight=600)
-    chart_left, chart_right, chart_top, baseline = 366.0, 816.0, 96.0, 240.0
-    daily_max = max((max(values, default=0) for values in s["daily"].values()), default=0)
-    scale = 1.0
-    if daily_max > 0:
-        magnitude = 10 ** math.floor(math.log10(daily_max))
-        scale = next(multiplier * magnitude for multiplier in (1, 2, 2.5, 5, 10)
-                     if multiplier * magnitude >= daily_max)
-    for fraction in (0.0, 0.5, 1.0):
-        y = baseline - fraction * (baseline - chart_top)
-        parts.append(f'<path d="M{chart_left:g} {y:g}H{chart_right:g}" stroke="{grid}"/>')
-        text(chart_left - 8, y + 3, fmt_tokens(round(scale * fraction)), 10, muted, anchor="end")
-    for provider in s["providers"]:
-        values = s["daily"][provider["key"]]
-        points = [(chart_left + i * (chart_right - chart_left) / max(days - 1, 1),
-                   baseline - value / scale * (baseline - chart_top))
-                  for i, value in enumerate(values)]
-        path = f'M{points[0][0]:.2f},{points[0][1]:.2f}'
-        for i in range(len(points) - 1):
-            p0, p1 = points[max(i - 1, 0)], points[i]
-            p2, p3 = points[i + 1], points[min(i + 2, len(points) - 1)]
-            c1x = p1[0] + (p2[0] - p0[0]) / 6
-            c2x = p2[0] - (p3[0] - p1[0]) / 6
-            c1y = min(baseline, max(chart_top, p1[1] + (p2[1] - p0[1]) / 6))
-            c2y = min(baseline, max(chart_top, p2[1] - (p3[1] - p1[1]) / 6))
-            path += f' C{c1x:.2f},{c1y:.2f} {c2x:.2f},{c2y:.2f} {p2[0]:.2f},{p2[1]:.2f}'
-        series_color = color(provider["key"])
-        area = path + f' L{points[-1][0]:.2f},{baseline:g} L{points[0][0]:.2f},{baseline:g} Z'
-        parts.append(f'<path d="{area}" fill="{series_color}" fill-opacity="0.12"/>')
-        parts.append(f'<path d="{path}" fill="none" stroke="{series_color}" stroke-width="1.5"/>')
-    for index in sorted({0, (days - 1) // 2, days - 1}):
-        day = start + timedelta(days=index)
-        x = chart_left + index * (chart_right - chart_left) / max(days - 1, 1)
-        anchor = "start" if index == 0 else "end" if index == days - 1 else "middle"
-        text(x, 260, f'{day:%b} {day.day}'.upper(), 10, muted, anchor=anchor)
-
-    text(24, 300, "Totals", 13, weight=600)
-    totals = [("Processed tokens", fmt_tokens(s["tokens"])),
-              ("Cached input", fmt_tokens(s["cached"])),
-              ("Uncached input", fmt_tokens(s["uncached"])),
-              ("Output", fmt_tokens(s["output"])),
-              ("Est. API cost", fmt_cost(s["cost"]))]
-    for index, (label, value) in enumerate(totals):
-        x = 24 + index * (816 - 24) / 5
-        text(x, 325, label, 12, muted)
-        text(x, 347, value, 15, weight=600)
-    text(24, 380, "Model", 11, muted)
-    for x, label in ((560, "Cost"), (680, "Share"), (816, "Tokens")):
-        text(x, 380, label, 11, muted, anchor="end")
-    separator(389)
-    for index, model in enumerate(models):
-        y = 408 + index * 28
-        dot(28, y - 4, model["provider"])
-        text(40, y, model["name"], 13)
-        text(560, y, fmt_cost(model["cost"]), 13, anchor="end")
-        share = "<0.1%" if model["share"] < 0.1 else f'{model["share"]:.1f}%'
-        text(680, y, share, 13, anchor="end")
-        text(816, y, fmt_tokens(model["tokens"]), 13, anchor="end")
-        separator(y + 9)
-    text(24, height - 15,
-         f'From local Claude Code + Codex logs via T3 Code · updated {updated:%Y-%m-%d}',
-         10, muted)
-    parts.extend(["</g>", "</svg>"])
-    return "\n".join(parts) + "\n"
+    title = f'{short(s["total"])} tokens burned from {s["start"]} to {s["end"]}, about ${s["cost"]:,.0f} at API prices. One match per day; more burned means more tokens.'
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-label="{title}"><title>{title}</title>'
+            "<style>.e{animation:e 3s ease-in-out infinite}@keyframes e{0%,100%{opacity:.25}50%{opacity:1}}.k{animation:k .5s ease-in-out infinite alternate}"
+            "@keyframes k{0%{transform:scale(1,.94) skewX(-5deg)}50%{transform:scale(.93,1.08) skewX(2deg)}100%{transform:scale(1.05,1) skewX(6deg)}}"
+            "@media(prefers-reduced-motion:reduce){.e,.k{animation:none}}</style>" + "".join(out) + "</svg>\n")
 
 
-def main() -> None:
-    repo = Path(__file__).resolve().parent.parent
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    exporter = subparsers.add_parser("export")
-    exporter.add_argument("--days", type=int, default=45)
-    exporter.add_argument("--claude-root", type=Path, default=Path.home() / ".claude" / "projects")
-    exporter.add_argument("--codex-root", type=Path, default=Path.home() / ".codex" / "sessions")
-    exporter.add_argument("--rates", type=Path, default=Path.home() / ".t3" / "userdata" / "usage-model-rates.json")
-    exporter.add_argument("--data", type=Path, default=Path("data/usage.json"))
-    renderer = subparsers.add_parser("render")
-    renderer.add_argument("--days", type=int, default=30)
-    renderer.add_argument("--tz")
-    renderer.add_argument("--data", type=Path, default=Path("data/usage.json"))
-    renderer.add_argument("--out", type=Path, default=Path("assets"))
+    parser.add_argument("--data", type=Path, default=REPO / "data" / "usage")
+    parser.add_argument("--out", type=Path, default=REPO / "assets")
     args = parser.parse_args()
-    if args.days < 1:
-        parser.error("--days must be positive")
-
-    def resolve(path: Path) -> Path:
-        path = path.expanduser()
-        return path if path.is_absolute() else repo / path
-
-    data_path = resolve(args.data)
-    if args.command == "export":
-        today = date.today()
-        start = today - timedelta(days=args.days - 1)
-        since_ms = int(datetime.combine(start, time.min).timestamp() * 1000)
-        records = parse_claude(resolve(args.claude_root), since_ms) + parse_codex(resolve(args.codex_root), since_ms)
-        rates_path = resolve(args.rates)
-        rates = load_rates(rates_path) if rates_path.exists() else {}
-        aggregated: dict[tuple[str, str, str, str], list] = {}
-        for rec in records:
-            day = datetime.fromtimestamp(rec.ts_ms / 1000).date().isoformat()
-            session_hash = hashlib.sha256(rec.session.encode("utf-8")).hexdigest()[:12]
-            key = (day, rec.provider, rec.model, session_hash)
-            values = aggregated.setdefault(key, [0, 0, 0, 0, 0.0])
-            for index, value in enumerate(rec[4:]):
-                values[index] += value
-            values[4] += record_cost(rec, rates)
-        rows = []
-        if data_path.exists():
-            with data_path.open(encoding="utf-8") as stream:
-                rows = [row for row in json.load(stream)["rows"] if row[0] < start.isoformat()]
-        rows.extend([*key, *values[:4], round(values[4], 4)] for key, values in aggregated.items())
-        cutoff = (today - timedelta(days=60)).isoformat()
-        rows = sorted(row for row in rows if row[0] >= cutoff)
-        data = {"version": 1, "timezone": "America/New_York",
-                "updated": datetime.now().astimezone().isoformat(), "rows": rows}
-        data_path.parent.mkdir(parents=True, exist_ok=True)
-        with data_path.open("w", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps(data, separators=(",", ":")) + "\n")
-        print(f'{len(records):,} records, {len(rows):,} rows -> {args.data.as_posix()}')
-        return
-
-    with data_path.open(encoding="utf-8") as stream:
-        data = json.load(stream)
-    today = datetime.now(ZoneInfo(args.tz or data["timezone"])).date()
-    start = today - timedelta(days=args.days - 1)
-    summary = summarize(data["rows"], start, args.days)
-    updated = datetime.fromisoformat(data["updated"]).date()
-    out = resolve(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    for theme in ("light", "dark"):
-        with (out / f"usage-{theme}.svg").open("w", encoding="utf-8", newline="\n") as stream:
-            stream.write(render_svg(summary, theme, updated))
-    print(f'{fmt_tokens(summary["tokens"])} tokens, {summary["sessions"]:,} sessions, '
-          f'{fmt_cost(summary["cost"])} -> {args.out.as_posix().rstrip("/")}/')
+    # end on the last day any machine reported, so a quiet week does not drain the card
+    updated = max(datetime.fromisoformat(json.loads(p.read_text(encoding="utf-8"))["updated"]) for p in args.data.glob("*.json"))
+    end = updated.astimezone(ZoneInfo("America/New_York")).date()
+    summary = load(args.data, end - timedelta(days=DAYS - 1), end)
+    for theme in THEMES:
+        (args.out / f"usage-{theme}.svg").write_text(draw(summary, theme), encoding="utf-8", newline="\n")
+    print(f'{short(summary["total"])} tokens from {summary["machines"]} machines, ${summary["cost"]:,.0f}')
 
 
 if __name__ == "__main__":
