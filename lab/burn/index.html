@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>burn after reading</title>
+<link rel="stylesheet" href="../lab.css">
+<canvas id="view" aria-label="A letter you can set on fire"></canvas>
+<textarea id="words" class="sr" aria-label="Letter text" spellcheck="false"></textarea>
+<p class="note">click to strike a match. type to write your own letter.</p>
+<script type="module">
+import { context, program, buffer, attribute, run } from "../gl.js";
+
+const LETTER = `dear legacy codebase,
+
+today i opened the file called
+utils_final_v2_REAL.js
+
+i read all four thousand lines.
+i met doStuff(). i met doStuff2().
+
+i think we should see
+other repos.
+
+yours until the next deploy`;
+
+const view = document.getElementById("view"), words = document.getElementById("words");
+const gl = context(view, { alpha: false, antialias: false });
+gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float");
+words.value = LETTER;
+
+const QUAD = "in vec2 p; out vec2 uv; void main(){ uv = p * .5 + .5; gl_Position = vec4(p, 0, 1); }";
+const NOISE = `
+float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1)), f.x), f.y); }
+float fbm(vec2 p){ float a = .5, s = 0.; for (int i = 0; i < 5; i++) { s += a * noise(p); p = p * 2.03 + 17.; a *= .5; } return s; }`;
+
+// state: x heat, y paper left, z how close the fire has been, w burning right now
+const burnStep = program(gl, QUAD, `in vec2 uv; out vec4 o; uniform sampler2D state, page; uniform vec2 px; uniform vec3 match; uniform float time;
+${NOISE}
+void main(){
+  vec4 s = texture(state, uv);
+  float sum = 0., near = 0.;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec4 n = texture(state, uv + vec2(x, y) * px);
+    sum += n.x * (y < 0 ? 1.36 : y > 0 ? .72 : .92);            // heat climbs, so the paper above catches first
+    near = max(near, n.z - (x != 0 && y != 0 ? 1.41 : 1.) * .021);
+  }
+  float heat = sum / 9.;
+  float ink = texture(page, uv).a > .5 ? 1. - texture(page, uv).r : 0.;
+  float grain = fbm(uv / px * .035), fine = noise(uv / px * .5);
+  float catches = .22 + smoothstep(.25, .75, grain) * .34 + fine * .12 - ink * .16;     // ink is drier than paper: fire reads along the lines
+  float d = distance(uv / px, match.xy / px);
+  if (match.z > 0. && d < 7.) heat = 1.;
+  float burning = step(catches, heat) * step(.001, s.y);
+  float left = max(0., s.y - burning * (.018 + .03 * fine));
+  heat = burning > 0. ? min(1., heat + .13) : heat * .955;
+  if (s.y > 0. && left <= 0.) near = 1.;
+  o = vec4(heat, left, max(near, s.z * .9995), burning);
+}`);
+
+const flameStep = program(gl, QUAD, `in vec2 uv; out vec4 o; uniform sampler2D state, flame; uniform vec2 px; uniform float time;
+${NOISE}
+void main(){
+  vec2 q = uv / px;
+  float sway = fbm(vec2(q.x * .018, q.y * .013 - time * 1.7)) - .47, lick = noise(vec2(q.x * .07, q.y * .05 - time * 5.));
+  float now = textureLod(flame, uv, 0.).x;
+  vec2 from = uv - vec2(sway * 9., 2.6 + 3.2 * lick + now * 2.2) * px;
+  float carried = textureLod(flame, from, 0.).x * .72 + .07 * (textureLod(flame, from + vec2(px.x, 0), 0.).x + textureLod(flame, from - vec2(px.x, 0), 0.).x + textureLod(flame, from + vec2(0, px.y), 0.).x + textureLod(flame, from - vec2(0, px.y), 0.).x);
+  float fire = texture(state, uv).w * (.55 + .95 * noise(q * vec2(.09, .05) + vec2(time * .7, -time * 4.)));
+  o = vec4(max(carried * (.945 + .035 * lick) - .006, fire), 0, 0, 1);
+}`);
+
+const paint = program(gl, QUAD, `in vec2 uv; out vec4 o; uniform sampler2D state, flame, page; uniform vec2 px, size; uniform float time;
+${NOISE}
+vec3 fireColour(float t){ return vec3(1.5, .34, .03) * smoothstep(0., .45, t) + vec3(.9, .70, .06) * smoothstep(.35, .9, t) + vec3(.2, .5, .6) * smoothstep(.85, 1.25, t); }
+void main(){
+  vec4 s = texture(state, uv);
+  vec2 q = uv / px;
+  float light = textureLod(flame, uv, 4.).x + textureLod(flame, uv, 6.).x * 1.6;
+  vec3 room = vec3(.045, .036, .05) * (1.2 - length(uv - .5)) + vec3(.5, .15, .03) * light * .35;
+  vec4 page_ = texture(page, uv);
+  float fibre = fbm(q * vec2(.9, .35)) * .10 + noise(q * 1.7) * .05;
+  vec3 sheet = page_.rgb * (.90 - fibre) * vec3(1.12, 1.07, 1.0) * (.88 + .3 * uv.y);
+  float reach = s.z + (fbm(q * .06) - .5) * .28;
+  sheet = mix(sheet, sheet * vec3(.80, .56, .33), smoothstep(.30, .62, reach));
+  sheet = mix(sheet, vec3(.13, .07, .045), smoothstep(.60, .80, reach));
+  sheet = mix(sheet, vec3(.022, .017, .018), smoothstep(.80, .93, reach));
+  sheet += sheet * vec3(2.6, 1.15, .40) * light * 1.1;
+  float edge = smoothstep(.0, .5, s.w) + .55 * smoothstep(.35, .9, s.x) * step(.001, s.y);
+  sheet += vec3(1.5, .38, .05) * edge;
+  float there = page_.a * smoothstep(.0, .10, s.y);
+  vec3 c = mix(room, sheet, there);
+  float ash = page_.a * (1. - there);
+  c += ash * vec3(1., .20, .03) * smoothstep(.70, .95, noise(q * .16 + time * .12)) * s.x * 1.5;
+  float f = textureLod(flame, uv, 0.).x;
+  c = mix(c, c * vec3(.55, .16, .03), smoothstep(.05, .5, f));      // fire tints what is behind it, or it washes out on white
+  c += fireColour(f) * smoothstep(.03, .3, f);
+  c = 1. - exp(-c * 1.35);
+  o = vec4(pow(c, vec3(.92)), 1);
+}`);
+
+const quad = buffer(gl, new Float32Array([-1, -1, 3, -1, -1, 3]));
+let W, H, state, flame, page, rect, clock = 0, spent = 0, match = [0, 0, 0];
+
+function target(w, h, mips) {
+  const make = () => {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (mips) gl.generateMipmap(gl.TEXTURE_2D);       // without mips the texture reads as empty
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return { tex, fbo };
+  };
+  return { read: make(), write: make(), swap() { [this.read, this.write] = [this.write, this.read]; } };
+}
+
+function drawPage() {
+  const sheet = new OffscreenCanvas(view.width, view.height), c = sheet.getContext("2d");
+  const s = Math.min(view.width / 900, view.height / 860), w = 640 * s, h = 760 * s;
+  rect = { x: (view.width - w) / 2, y: (view.height - h) / 2 - 8 * s, w, h };
+  c.translate(view.width / 2, view.height / 2 - 8 * s);
+  c.rotate(-0.018);
+  c.fillStyle = "#fffdf6";
+  c.fillRect(-w / 2, -h / 2, w, h);
+  const lines = words.value.split("\n"), size = Math.min(31, 560 / Math.max(...lines.map((l) => l.length), 18) / .56, 640 / Math.max(lines.length, 1) / 1.6);
+  c.fillStyle = "#17130f";
+  c.font = `600 ${size * s}px "American Typewriter", "Courier Prime", "Courier New", monospace`;
+  c.textBaseline = "middle";
+  lines.forEach((line, i) => c.fillText(line, -w / 2 + 48 * s, -h / 2 + 74 * s + i * size * 1.62 * s, w - 90 * s));
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.bindTexture(gl.TEXTURE_2D, page);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sheet);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+
+function freshSheet() {
+  drawPage();
+  const data = new Float32Array(W * H * 4);
+  const scale = W / view.width, turn = -0.018, cx = view.width / 2, cy = rect.y + rect.h / 2;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const dx = (x + .5) / scale - cx, dy = view.height - (y + .5) / scale - cy;
+    const u = dx * Math.cos(turn) + dy * Math.sin(turn), v = -dx * Math.sin(turn) + dy * Math.cos(turn);
+    data[(y * W + x) * 4 + 1] = Math.abs(u) < rect.w / 2 && Math.abs(v) < rect.h / 2 ? 1 : 0;
+  }
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.bindTexture(gl.TEXTURE_2D, state.read.tex);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H, gl.RGBA, gl.FLOAT, data);
+  spent = 0;
+}
+
+function resize() {
+  const ratio = Math.min(devicePixelRatio, 2);
+  view.width = innerWidth * ratio; view.height = innerHeight * ratio;
+  const scale = Math.min(1, 900 / Math.max(view.width, view.height));
+  W = Math.round(view.width * scale); H = Math.round(view.height * scale);
+  state = target(W, H); flame = target(W, H, true); page ??= gl.createTexture();
+  freshSheet();
+}
+
+function pass(prog, to, w, h, textures, extra = {}) {
+  gl.useProgram(prog.id);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, to);
+  gl.viewport(0, 0, w, h);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  attribute(gl, prog, "p", 2, 2, 0);
+  Object.entries(textures).forEach(([name, tex], i) => {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(prog.u[name], i);
+  });
+  gl.uniform2f(prog.u.px, 1 / W, 1 / H);
+  gl.uniform1f(prog.u.time, clock);
+  if (prog.u.match) gl.uniform3f(prog.u.match, ...match);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function strike(x, y) {
+  match = [x / innerWidth, 1 - y / innerHeight, 1];
+  if (!spent) spent = 0.001;
+}
+
+function step(dt) {
+  clock += dt;
+  if (spent) spent += dt;
+  if (spent > 21) freshSheet();
+  for (let i = 0; i < 2; i++) {
+    pass(burnStep, state.write.fbo, W, H, { state: state.read.tex, page });
+    state.swap();
+    match[2] = 0;
+  }
+  pass(flameStep, flame.write.fbo, W, H, { state: state.read.tex, flame: flame.read.tex });
+  flame.swap();
+}
+
+function draw() {
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, flame.read.tex);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  pass(paint, null, view.width, view.height, { state: state.read.tex, flame: flame.read.tex, page });
+}
+
+addEventListener("resize", resize);
+view.addEventListener("pointerdown", (e) => strike(e.clientX, e.clientY));
+view.addEventListener("click", () => words.focus({ preventScroll: true }));    // after the press, or the browser takes focus back
+view.addEventListener("pointermove", (e) => { if (e.buttons) strike(e.clientX, e.clientY); });
+addEventListener("keydown", (e) => { if (e.key !== "Tab") words.focus({ preventScroll: true }); });
+words.addEventListener("input", freshSheet);
+window.strike = strike;
+resize();
+run(step, draw);
+</script>
+</html>
