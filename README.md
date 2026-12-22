@@ -5,15 +5,10 @@ i build stuff. sometimes it works. [victorivanov.engineer](https://victorivanov.
 ## things i made
 
 <p align="center">
-  <a href="https://github.com/LLRHook/linky"><img src="assets/labels/linky.svg" width="32%" alt="linky: Discord bot that fixes social link previews"></a>
-  <a href="https://github.com/LLRHook/citybase"><img src="assets/labels/citybase.svg" width="32%" alt="citybase: turns a repo into a city and sends coding agents out on quests"></a>
-  <a href="https://github.com/LLRHook/mailit"><img src="assets/labels/mailit.svg" width="32%" alt="mailit: self-hosted email platform"></a>
-  <a href="https://github.com/LLRHook/what-made-em-so-mad"><img src="assets/labels/what-made-em-so-mad.svg" width="32%" alt="what-made-em-so-mad: finds and clips the reaction moments in streamer VODs"></a>
-  <a href="https://github.com/LLRHook/appshot"><img src="assets/labels/appshot.svg" width="32%" alt="appshot: App Store screenshot generator"></a>
-  <a href="https://github.com/LLRHook/fix-youtube"><img src="assets/labels/fix-youtube.svg" width="32%" alt="fix-youtube: browser extension that hides Shorts"></a>
+  <a href="https://github.com/LLRHook/linky"><img src="assets/labels/linky.svg" width="40%" alt="linky: Discord bot that fixes social link previews"></a>
+  &nbsp;
+  <a href="https://github.com/LLRHook/checksinmyhead"><img src="assets/labels/billington.svg" width="40%" alt="billington: app that splits bills for a group, no accounts"></a>
 </p>
-
-also in the drawer: [tcg-order-printer](https://github.com/LLRHook/tcg-order-printer) prints card orders in one click, [youtube-fact-checker](https://github.com/LLRHook/youtube-fact-checker) checks what people say on the internet, [retrocast](https://github.com/LLRHook/retrocast) is Discord, but in Go, [applybase](https://github.com/LLRHook/applybase) tracks job applications, and [claude-statusline](https://github.com/LLRHook/claude-statusline) and [usage-widget](https://github.com/LLRHook/usage-widget) watch the meter.
 
 ## things i was not asked to make
 
