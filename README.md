@@ -12,9 +12,21 @@ i build stuff. sometimes it works. [victorivanov.engineer](https://victorivanov.
 
 ## things i was not asked to make
 
-no build step, no libraries, nothing useful. click one and play with it.
+click one and play with it.
 
 <table>
+<tr>
+<td width="50%"><a href="https://llrhook.github.io/citybase/"><img src="assets/lab/citybase.webp" width="100%" alt="A pixel town grows on an island as a project's history plays"></a></td>
+<td>
+
+### [citybase](https://llrhook.github.io/citybase/)
+
+linky and billington, as towns.
+
+every building is a folder and every person is a coding agent that worked on it. press play and watch a project get built from its first commit. [the code](https://github.com/LLRHook/citybase) does this for any repo.
+
+</td>
+</tr>
 <tr>
 <td width="50%"><a href="https://llrhook.github.io/LLRHook/lab/burn/"><img src="assets/lab/burn.webp" width="100%" alt="A typed letter to a legacy codebase catches fire and burns away"></a></td>
 <td>
