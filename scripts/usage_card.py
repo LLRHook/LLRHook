@@ -7,11 +7,16 @@ Reads every machine's ledger in data/usage/ and writes assets/usage-{dark,light}
 import argparse
 import json
 import math
+import os
 import random
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from xml.sax.saxutils import escape as xml_escape
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPO = Path(__file__).resolve().parent.parent
 GLYPHS = json.loads((Path(__file__).resolve().parent / "glyphs.json").read_text(encoding="utf-8"))
@@ -22,14 +27,49 @@ THEMES = {
     "light": {"ink": "#1f1a1c", "soft": "#6b6260", "char": "#2a2423", "edge": "#5d504a", "shade": "#c9beb2"},
 }
 TINT = {"claude": "#f0632d", "codex": "#2f6fe0", "antigravity": "#17996b"}
+XML_ATTR_ENTITIES = {'"': "&quot;"}
 
 
-def words(value, face, size, x, y, fill, anchor="start", track=0.0):
-    k, chars = size / 1000, [GLYPHS[face][c] for c in str(value)]
-    width = sum(advance * k + track for advance, _ in chars) - track
+def _glyph(face, ch):
+    table = GLYPHS[face]
+    entry = table.get(ch)
+    if entry is not None:
+        return entry
+    return table.get("?") or table.get(" ") or [0, ""]
+
+
+def _measure_units(value, face):
+    return sum(_glyph(face, ch)[0] for ch in str(value))
+
+
+def words(value, face, size, x, y, fill, anchor="start", track=0.0, glyph_defs=None):
+    k = size / 1000
+    text = str(value)
+    if not text:
+        return ""
+    chars = [(ch, *_glyph(face, ch)) for ch in text]
+    width = sum(advance * k + track for _, advance, _ in chars) - track
     x -= {"start": 0, "middle": width / 2, "end": width}[anchor]
+    if glyph_defs is not None:
+        out, cursor_u = [], 0.0
+        track_u = track / k if track else 0.0
+        for ch, advance, path in chars:
+            if path:
+                key = (face, ch)
+                gid = glyph_defs["ids"].get(key)
+                if gid is None:
+                    gid = f"g{len(glyph_defs['ids'])}"
+                    glyph_defs["ids"][key] = gid
+                    glyph_defs["paths"].append(f'<path id="{gid}" d="{path}"/>')
+                if cursor_u == 0:
+                    out.append(f'<use href="#{gid}"/>')
+                else:
+                    pos = f"{int(cursor_u)}" if cursor_u == int(cursor_u) else f"{cursor_u:.1f}"
+                    out.append(f'<use href="#{gid}" x="{pos}"/>')
+            cursor_u += advance + track_u
+        return f'<g fill="{fill}" transform="translate({x:.1f} {y:.1f}) scale({k:.4f})">{"".join(out)}</g>'
     out = []
-    for advance, path in chars:
+    for _, advance, path in chars:
         if path:
             out.append(f'<path transform="translate({x:.1f} {y:.1f}) scale({k:.4f})" d="{path}"/>')
         x += advance * k + track
@@ -37,15 +77,109 @@ def words(value, face, size, x, y, fill, anchor="start", track=0.0):
 
 
 def short(n):
-    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+    units = ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K"))
+    for idx, (size, unit) in enumerate(units):
         if n >= size:
-            return f"{float(f'{n / size:.3g}'):g}{unit}"
-    return str(n)
+            rounded = float(f"{n / size:.3g}")
+            if rounded >= 1000 and idx > 0:
+                size, unit = units[idx - 1]
+                rounded = float(f"{n / size:.3g}")
+            text = f"{rounded:.0f}" if rounded >= 1000 else f"{rounded:g}"
+            return f"{text}{unit}"
+    return str(int(n)) if isinstance(n, float) and n.is_integer() else str(n)
 
 
-def load(folder, start, end):
+def validate_ledger(ledger, source="<ledger>"):
+    errors = []
+    if not isinstance(ledger, dict):
+        return [f"{source}: root must be a JSON object"]
+    updated = ledger.get("updated")
+    if not isinstance(updated, str):
+        errors.append(f"{source}: missing or non-string 'updated'")
+    else:
+        try:
+            datetime.fromisoformat(updated)
+        except ValueError:
+            errors.append(f"{source}: invalid ISO timestamp in 'updated': {updated!r}")
+    rows = ledger.get("rows")
+    if not isinstance(rows, list):
+        errors.append(f"{source}: missing or non-list 'rows'")
+        return errors
+    seen = set()
+    for idx, row in enumerate(rows):
+        if not isinstance(row, list) or len(row) != 8:
+            errors.append(f"{source}: row {idx} must have 8 elements")
+            continue
+        day, tool, model, *counts, usd = row
+        if not isinstance(day, str):
+            errors.append(f"{source}: row {idx} day must be string")
+        else:
+            try:
+                date.fromisoformat(day)
+            except ValueError:
+                errors.append(f"{source}: row {idx} invalid ISO date {day!r}")
+        if not isinstance(tool, str) or not tool:
+            errors.append(f"{source}: row {idx} provider must be non-empty string")
+        if not isinstance(model, str) or not model:
+            errors.append(f"{source}: row {idx} model must be non-empty string")
+        for c_idx, count in enumerate(counts):
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                errors.append(f"{source}: row {idx} token count[{c_idx}] must be non-negative int")
+        if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0:
+            errors.append(f"{source}: row {idx} usd must be finite non-negative number")
+        key = (day, tool, model)
+        if key in seen:
+            errors.append(f"{source}: row {idx} duplicate key {key!r}")
+        seen.add(key)
+    return errors
+
+
+def validate_glyphs(glyphs=GLYPHS):
+    errors = []
+    for face in ("big", "bold", "text"):
+        table = glyphs.get(face)
+        if not isinstance(table, dict) or not table:
+            errors.append(f"glyphs.json: missing face {face!r}")
+    for ch in "0123456789.KMBT":
+        if ch not in glyphs.get("big", {}):
+            errors.append(f"glyphs.json: big face missing {ch!r}")
+    return errors
+
+
+def load_ledgers(folder):
+    paths = sorted(Path(folder).glob("*.json"))
+    if not paths:
+        raise ValueError(f"no usage ledgers found in {folder}")
+    ledgers, errors = [], []
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{path.name}: {exc}")
+            continue
+        ledger_errors = validate_ledger(data, path.name)
+        if ledger_errors:
+            errors.extend(ledger_errors)
+        else:
+            ledgers.append(data)
+    if errors:
+        raise ValueError("ledger validation failed:\n" + "\n".join(errors))
+    return ledgers
+
+
+def resolve_end_date(ledgers):
+    updated = max(datetime.fromisoformat(ledger["updated"]) for ledger in ledgers)
+    try:
+        return updated.astimezone(ZoneInfo("America/New_York")).date()
+    except ZoneInfoNotFoundError:
+        tz = updated.tzinfo or timezone.utc
+        return updated.astimezone(tz).date()
+
+
+def load(folder, start, end, ledgers=None):
     days, tools, models, cost = Counter(), Counter(), Counter(), 0.0
-    ledgers = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(folder.glob("*.json"))]
+    if ledgers is None:
+        ledgers = load_ledgers(folder)
     for ledger in ledgers:
         for day, tool, model, *counts, usd in ledger["rows"]:
             if start <= date.fromisoformat(day) <= end:
@@ -62,17 +196,24 @@ def load(folder, start, end):
 
 def draw(s, theme):
     c, out = THEMES[theme], []
-    peak = max(s["days"]) or 1
+    glyph_defs = {"ids": {}, "paths": []}
+    shape_defs = [
+        f'<path id="mc" d="M-5.5 15V-2q3-5 5.5-2t5.5 0V10q-3 7-5.5 2t-5.5 3Z" fill="{c["char"]}"/>',
+        '<path id="me" d="M-5 14q3-6 5.5-2t5-2" stroke="#ff5a1a" stroke-width="2.6" fill="none"/>',
+    ]
+    raw_peak = max(s["days"]) if s["days"] else 0
+    peak = raw_peak or 1
     left, step, foot, tall = 50, 25.4, 376, 208
     day_name = lambda d: f"{d:%b} {d.day}".lower()
+    hottest_day = s["start"] + timedelta(days=s["days"].index(raw_peak)) if s["days"] else s["start"]
 
-    out.append(words(short(s["total"]), "big", 74, 24, 82, c["ink"]))
-    out.append(words("tokens burned in 30 days", "bold", 23, 27, 114, c["ink"]))
-    facts = [(f"${s['cost']:,.0f}", "at API prices"), (short(peak), f"hottest day, {day_name(s['start'] + timedelta(days=s['days'].index(peak)))}")]
+    out.append(words(short(s["total"]), "big", 74, 24, 82, c["ink"], glyph_defs=glyph_defs))
+    out.append(words("tokens burned in 30 days", "bold", 23, 27, 114, c["ink"], glyph_defs=glyph_defs))
+    facts = [(f"${s['cost']:,.0f}", "at API prices"), (short(raw_peak), f"hottest day, {day_name(hottest_day)}")]
     for i, (value, label) in enumerate(facts):
         x = 816 - (len(facts) - 1 - i) * 168
-        out.append(words(value, "bold", 34, x, 62, c["ink"], "end"))
-        out.append(words(label, "text", 17, x, 86, c["soft"], "end"))
+        out.append(words(value, "bold", 34, x, 62, c["ink"], "end", glyph_defs=glyph_defs))
+        out.append(words(label, "text", 17, x, 86, c["soft"], "end", glyph_defs=glyph_defs))
 
     for i, tokens in enumerate(s["days"]):
         rng = random.Random((s["start"] + timedelta(days=i)).toordinal())   # a day keeps its shape
@@ -90,12 +231,14 @@ def draw(s, theme):
             curl = rng.choice((-1, 1)) * min(15, 4 + burned * 15) * rng.uniform(.7, 1.1)
             tip = (x + curl, top + length * rng.uniform(.88, 1))
             bend = f'M{x:.1f} {top + 3:.1f}C{x - curl * .5:.1f} {top + length * .35:.1f} {x + curl * 1.3:.1f} {top + length * .6:.1f} {tip[0]:.1f} {tip[1]:.1f}'
-            stick.append(f'<path d="{bend}" stroke="{c["char"]}" stroke-width="7.5" stroke-linecap="round" fill="none"/>'
-                         f'<path d="{bend}" stroke="{c["edge"]}" stroke-width="1.5" stroke-linecap="round" fill="none" transform="translate(-1.6 0)"/>'
+            bid = f"b{i}"
+            shape_defs.append(f'<path id="{bid}" d="{bend}"/>')
+            stick.append(f'<use class="c" href="#{bid}" stroke="{c["char"]}" stroke-width="7.5"/>'
+                         f'<use class="c" href="#{bid}" stroke="{c["edge"]}" stroke-width="1.5" transform="translate(-1.6 0)"/>'
                          f'<ellipse cx="{tip[0]:.1f}" cy="{tip[1]:.1f}" rx="6" ry="8" fill="{c["char"]}"/>'
                          f'<rect x="{x - 5.5:.1f}" y="{top:.1f}" width="11" height="{keep + 14:.1f}" fill="#e2b678"/><rect x="{x - 5.5:.1f}" y="{top:.1f}" width="4" height="{keep + 14:.1f}" fill="#f4d6a2"/>'
-                         f'<path d="M{x - 5.5:.1f} {top + 15:.1f}V{top - 2:.1f}q3-5 5.5-2t5.5 0V{top + 10:.1f}q-3 7-5.5 2t-5.5 3Z" fill="{c["char"]}"/>'
-                         f'<path class="e" style="animation-delay:-{rng.uniform(0, 3):.1f}s" d="M{x - 5:.1f} {top + 14:.1f}q3-6 5.5-2t5-2" stroke="#ff5a1a" stroke-width="2.6" fill="none"/>')
+                         f'<use href="#mc" x="{x:.1f}" y="{top:.1f}"/>'
+                         f'<use class="e" style="animation-delay:-{rng.uniform(0, 3):.1f}s" href="#me" x="{x:.1f}" y="{top:.1f}"/>')
         stick.append("</g>")
         if i == DAYS - 1 and tokens >= peak * .004:     # today is still burning
             stick.append(f'<g transform="translate({x:.1f} {top + 6:.1f}) scale(.42)"><g class="k"><path fill="#ff6a1f" d="M0 14C-30 10-32-24-16-52-8-68 2-82 0-108 22-84 36-46 28-14 24 4 12 14 0 14Z"/>'
@@ -106,9 +249,10 @@ def draw(s, theme):
     for x in (300, 540):
         out.append(f'<rect x="{x - 17}" y="{foot + 11}" width="34" height="5" rx="2.5" fill="#8d1b17"/><rect x="{x - 17}" y="{foot + 9}" width="34" height="5" rx="2.5" fill="#e9e4e0"/>')
     for i in range(1, DAYS, 7):
-        out.append(words(day_name(s["start"] + timedelta(days=i)), "bold", 17, left + i * step, foot + 33, "#fff4e6", "middle"))
+        out.append(words(day_name(s["start"] + timedelta(days=i)), "bold", 17, left + i * step, foot + 33, "#fff4e6", "middle", glyph_defs=glyph_defs))
 
     x, total = 24.0, sum(s["tools"].values()) or 1
+    tool_parts = []
     for tool, n in s["tools"].most_common():
         width = 792 * n / total
         out.append(f'<rect x="{x:.1f}" y="446" width="{max(width - 3, 1):.1f}" height="9" fill="{TINT.get(tool, c["soft"])}"/>')
@@ -116,31 +260,71 @@ def draw(s, theme):
     x = 24.0
     for tool, n in s["tools"].most_common():
         name, share = TOOLS.get(tool, tool), f"{n / total * 100:.0f}%" if n / total >= .01 else "<1%"
-        out.append(f'<rect x="{x:.1f}" y="470" width="11" height="11" fill="{TINT.get(tool, c["soft"])}"/>' + words(f"{name} {share}", "bold", 18, x + 18, 482, c["ink"]))
-        x += 36 + sum(GLYPHS["bold"][ch][0] for ch in f"{name} {share}") * .018
-    (_, model), n = s["models"].most_common(1)[0]
-    out.append(words(f"mostly {model}, {short(n)}", "text", 18, 816, 482, c["soft"], "end"))
+        tool_parts.append(f"{name} {share}")
+        out.append(f'<rect x="{x:.1f}" y="470" width="11" height="11" fill="{TINT.get(tool, c["soft"])}"/>' + words(f"{name} {share}", "bold", 18, x + 18, 482, c["ink"], glyph_defs=glyph_defs))
+        x += 36 + _measure_units(f"{name} {share}", "bold") * .018
+    top_model_note = ""
+    if s["models"]:
+        (_, model), n = s["models"].most_common(1)[0]
+        out.append(words(f"mostly {model}, {short(n)}", "text", 18, 816, 482, c["soft"], "end", glyph_defs=glyph_defs))
+        top_model_note = f" Mostly {model} ({short(n)})."
 
     title = f'{short(s["total"])} tokens burned from {s["start"]} to {s["end"]}, about ${s["cost"]:,.0f} at API prices. One match per day; more burned means more tokens.'
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-label="{title}"><title>{title}</title>'
-            "<style>.e{animation:e 3s ease-in-out infinite}@keyframes e{0%,100%{opacity:.25}50%{opacity:1}}.k{animation:k .5s ease-in-out infinite alternate}"
+    desc = f'Hottest day: {short(raw_peak)} on {day_name(hottest_day)}.'
+    if tool_parts:
+        desc += f' Breakdown: {", ".join(tool_parts)}.'
+    desc += top_model_note
+    title_attr = xml_escape(title, XML_ATTR_ENTITIES)
+    title_text = xml_escape(title)
+    desc_text = xml_escape(desc)
+    defs_xml = "".join(shape_defs) + "".join(glyph_defs["paths"])
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-label="{title_attr}"><title>{title_text}</title><desc>{desc_text}</desc>'
+            "<style>.c{stroke-linecap:round;fill:none}.e{animation:e 3s ease-in-out infinite}@keyframes e{0%,100%{opacity:.25}50%{opacity:1}}.k{animation:k .5s ease-in-out infinite alternate}"
             "@keyframes k{0%{transform:scale(1,.94) skewX(-5deg)}50%{transform:scale(.93,1.08) skewX(2deg)}100%{transform:scale(1.05,1) skewX(6deg)}}"
-            "@media(prefers-reduced-motion:reduce){.e,.k{animation:none}}</style>" + "".join(out) + "</svg>\n")
+            "@media(prefers-reduced-motion:reduce){.e,.k{animation:none}}</style>"
+            f"<defs>{defs_xml}</defs>" + "".join(out) + "</svg>\n")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=REPO / "data" / "usage")
     parser.add_argument("--out", type=Path, default=REPO / "assets")
+    parser.add_argument("--check", action="store_true", help="validate ledgers, glyphs, and rendered SVG XML without writing files")
     args = parser.parse_args()
+    glyph_errors = validate_glyphs()
+    if glyph_errors:
+        raise ValueError("\n".join(glyph_errors))
     # end on the last day any machine reported, so a quiet week does not drain the card
-    updated = max(datetime.fromisoformat(json.loads(p.read_text(encoding="utf-8"))["updated"]) for p in args.data.glob("*.json"))
-    end = updated.astimezone(ZoneInfo("America/New_York")).date()
-    summary = load(args.data, end - timedelta(days=DAYS - 1), end)
-    for theme in THEMES:
-        (args.out / f"usage-{theme}.svg").write_text(draw(summary, theme), encoding="utf-8", newline="\n")
+    ledgers = load_ledgers(args.data)
+    end = resolve_end_date(ledgers)
+    summary = load(args.data, end - timedelta(days=DAYS - 1), end, ledgers=ledgers)
+    rendered = {theme: draw(summary, theme) for theme in THEMES}
+    if args.check:
+        for theme, svg in rendered.items():
+            ET.fromstring(svg)
+        print(f'OK: {short(summary["total"])} tokens from {summary["machines"]} machines, ${summary["cost"]:,.0f}')
+        return
+    for theme, svg in rendered.items():
+        _write_atomic(args.out / f"usage-{theme}.svg", svg)
     print(f'{short(summary["total"])} tokens from {summary["machines"]} machines, ${summary["cost"]:,.0f}')
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        sys.exit(1)

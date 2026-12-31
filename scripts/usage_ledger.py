@@ -10,7 +10,9 @@ Row: [day, provider, model, input, cache_read, cache_write, output, usd]
 
 import argparse
 import json
+import os
 import subprocess
+import tempfile
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -95,6 +97,23 @@ def from_git_history() -> list[list]:
     return [[*key, *values[:4], round(values[4], 4)] for key, values in totals.items()]
 
 
+def write_ledger(path: Path, rows: list[list], updated: str | None = None) -> None:
+    """Write a ledger JSON file atomically so an interrupted run cannot corrupt history."""
+    timestamp = updated or datetime.now().astimezone().isoformat(timespec="seconds")
+    body = ",\n".join(json.dumps(row, separators=(",", ":")) for row in rows)
+    payload = f'{{"version":2,"updated":"{timestamp}","rows":[\n{body}\n]}}\n'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(payload)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("machine", help="ledger name, for example mac, desktop or linux")
@@ -115,10 +134,7 @@ def main() -> None:
         merge(ledger, from_git_history())
     cutoff = (date.today() - timedelta(days=KEEP_DAYS)).isoformat()
     rows = sorted([*key, *values] for key, values in ledger.items() if key[0] >= cutoff and sum(values[:4]))
-    body = ",\n".join(json.dumps(row, separators=(",", ":")) for row in rows)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f'{{"version":2,"updated":"{datetime.now().astimezone().isoformat(timespec="seconds")}",'
-                    f'"rows":[\n{body}\n]}}\n', encoding="utf-8", newline="\n")
+    write_ledger(path, rows)
     after = sum(sum(row[3:7]) for row in rows)
     print(f"{args.machine}: {before / 1e9:.2f}B -> {after / 1e9:.2f}B tokens, {len(rows)} rows")
 
