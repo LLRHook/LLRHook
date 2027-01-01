@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPO = Path(__file__).resolve().parent.parent
 GLYPHS = json.loads((Path(__file__).resolve().parent / "glyphs.json").read_text(encoding="utf-8"))
-DAYS, W, H = 30, 840, 500
+DAYS, W, H = 30, 840, 560
 TOOLS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Gemini"}
 THEMES = {
     "dark": {"ink": "#f3ede4", "soft": "#a59d95", "char": "#3b3533", "edge": "#6a5d57", "shade": "#000000"},
@@ -28,6 +28,12 @@ THEMES = {
 }
 TINT = {"claude": "#f0632d", "codex": "#2f6fe0", "antigravity": "#17996b"}
 XML_ATTR_ENTITIES = {'"': "&quot;"}
+# Scale the outlined labels about their alignment points inside a narrow <img>.
+# The match positions and the lengths of the bars always use the same coordinates.
+NARROW = (
+    "@media(max-width:520px){.start,.end,.date,.key{transform:scale(1.5);transform-box:fill-box;"
+    "transform-origin:center}.start{transform-origin:left bottom}.end{transform-origin:right bottom}}"
+)
 
 
 def _glyph(face, ch):
@@ -207,13 +213,12 @@ def draw(s, theme):
     day_name = lambda d: f"{d:%b} {d.day}".lower()
     hottest_day = s["start"] + timedelta(days=s["days"].index(raw_peak)) if s["days"] else s["start"]
 
-    out.append(words(short(s["total"]), "big", 74, 24, 82, c["ink"], glyph_defs=glyph_defs))
-    out.append(words("tokens burned in 30 days", "bold", 23, 27, 114, c["ink"], glyph_defs=glyph_defs))
-    facts = [(f"${s['cost']:,.0f}", "at API prices"), (short(raw_peak), f"hottest day, {day_name(hottest_day)}")]
-    for i, (value, label) in enumerate(facts):
-        x = 816 - (len(facts) - 1 - i) * 168
-        out.append(words(value, "bold", 34, x, 62, c["ink"], "end", glyph_defs=glyph_defs))
-        out.append(words(label, "text", 17, x, 86, c["soft"], "end", glyph_defs=glyph_defs))
+    out.append(words(short(s["total"]), "big", 74, 24, 76, c["ink"], glyph_defs=glyph_defs))
+    out.append('<g class="start">' + words("tokens burned in 30 days", "bold", 24, 27, 116, c["ink"], glyph_defs=glyph_defs) + '</g>')
+    facts = [(535, f"${s['cost']:,.0f}", "at API prices"), (816, short(raw_peak), f"hottest day, {day_name(hottest_day)}")]
+    for x, value, label in facts:
+        out.append(words(value, "bold", 48, x, 76, c["ink"], "end", glyph_defs=glyph_defs))
+        out.append('<g class="end">' + words(label, "text", 24, x, 116, c["soft"], "end", glyph_defs=glyph_defs) + '</g>')
 
     for i, tokens in enumerate(s["days"]):
         rng = random.Random((s["start"] + timedelta(days=i)).toordinal())   # a day keeps its shape
@@ -245,29 +250,34 @@ def draw(s, theme):
                          '<path fill="#ffb52e" d="M0 12C-20 8-22-16-11-38-4-50 2-60 2-78 16-58 24-32 19-10 16 4 9 12 0 12Z"/><path fill="#fff3c4" d="M0 10C-11 7-12-8-6-22-2-30 1-36 2-46 9-34 13-20 10-6 8 4 5 10 0 10Z"/></g></g>')
         out.append("".join(stick))
 
-    out.append(f'<rect x="24" y="{foot}" width="792" height="50" rx="4" fill="#e23a2e"/><rect x="24" y="{foot}" width="792" height="6" fill="#ff7463"/><rect x="24" y="{foot + 41}" width="792" height="9" rx="4" fill="#b5251f"/>')
-    for x in (300, 540):
+    out.append(f'<rect x="24" y="{foot}" width="792" height="50" rx="4" fill="#cb3026"/><rect x="24" y="{foot}" width="792" height="6" fill="#ff7463"/><rect x="24" y="{foot + 41}" width="792" height="9" rx="4" fill="#b5251f"/>')
+    for x in (340, 520):
         out.append(f'<rect x="{x - 17}" y="{foot + 11}" width="34" height="5" rx="2.5" fill="#8d1b17"/><rect x="{x - 17}" y="{foot + 9}" width="34" height="5" rx="2.5" fill="#e9e4e0"/>')
     for i in range(1, DAYS, 7):
-        out.append(words(day_name(s["start"] + timedelta(days=i)), "bold", 17, left + i * step, foot + 33, "#fff4e6", "middle", glyph_defs=glyph_defs))
+        x = min(left + i * step, 763)
+        out.append('<g class="date">' + words(day_name(s["start"] + timedelta(days=i)), "bold", 24, x, foot + 34, "#fff4e6", "middle", glyph_defs=glyph_defs) + '</g>')
 
     x, total = 24.0, sum(s["tools"].values()) or 1
+    tools = s["tools"].most_common()
     tool_parts = []
-    for tool, n in s["tools"].most_common():
+    for tool, n in tools:
         width = 792 * n / total
         out.append(f'<rect x="{x:.1f}" y="446" width="{max(width - 3, 1):.1f}" height="9" fill="{TINT.get(tool, c["soft"])}"/>')
         x += width
-    x = 24.0
-    for tool, n in s["tools"].most_common():
         name, share = TOOLS.get(tool, tool), f"{n / total * 100:.0f}%" if n / total >= .01 else "<1%"
         tool_parts.append(f"{name} {share}")
-        out.append(f'<rect x="{x:.1f}" y="470" width="11" height="11" fill="{TINT.get(tool, c["soft"])}"/>' + words(f"{name} {share}", "bold", 18, x + 18, 482, c["ink"], glyph_defs=glyph_defs))
-        x += 36 + _measure_units(f"{name} {share}", "bold") * .018
+    widths = [24 + _measure_units(part, "bold") * .024 for part in tool_parts]
+    x = (W - sum(widths) - 24 * (len(widths) - 1)) / 2
+    out.append('<g class="key">')
+    for (tool, _), part, width in zip(tools, tool_parts, widths):
+        out.append(f'<rect x="{x:.1f}" y="478" width="15" height="15" fill="{TINT.get(tool, c["soft"])}"/>' + words(part, "bold", 24, x + 24, 494, c["ink"], glyph_defs=glyph_defs))
+        x += width + 24
     top_model_note = ""
     if s["models"]:
         (_, model), n = s["models"].most_common(1)[0]
-        out.append(words(f"mostly {model}, {short(n)}", "text", 18, 816, 482, c["soft"], "end", glyph_defs=glyph_defs))
+        out.append(words(f"mostly {model}, {short(n)}", "text", 24, W / 2, 526, c["soft"], "middle", glyph_defs=glyph_defs))
         top_model_note = f" Mostly {model} ({short(n)})."
+    out.append('</g>')
 
     title = f'{short(s["total"])} tokens burned from {s["start"]} to {s["end"]}, about ${s["cost"]:,.0f} at API prices. One match per day; more burned means more tokens.'
     desc = f'Hottest day: {short(raw_peak)} on {day_name(hottest_day)}.'
@@ -281,7 +291,7 @@ def draw(s, theme):
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-label="{title_attr}"><title>{title_text}</title><desc>{desc_text}</desc>'
             "<style>.c{stroke-linecap:round;fill:none}.e{animation:e 3s ease-in-out infinite}@keyframes e{0%,100%{opacity:.25}50%{opacity:1}}.k{animation:k .5s ease-in-out infinite alternate}"
             "@keyframes k{0%{transform:scale(1,.94) skewX(-5deg)}50%{transform:scale(.93,1.08) skewX(2deg)}100%{transform:scale(1.05,1) skewX(6deg)}}"
-            "@media(prefers-reduced-motion:reduce){.e,.k{animation:none}}</style>"
+            f"{NARROW}@media(prefers-reduced-motion:reduce){{.e,.k{{animation:none}}}}</style>"
             f"<defs>{defs_xml}</defs>" + "".join(out) + "</svg>\n")
 
 
