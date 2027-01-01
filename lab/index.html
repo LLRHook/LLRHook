@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>after hours · victor ivanov</title>
+<style>
+@font-face { font-family: Barlow; src: url(barlow.woff2) format("woff2"); font-display: swap; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { background: #100f13; color: #fff7e7; font: 18px/1.4 system-ui, sans-serif; margin: 0; }
+a { color: inherit; text-underline-offset: .2em; }
+main { width: min(1220px, 90%); margin: 0 auto; padding: 1.6rem 0 2rem; }
+header, footer, .title, h2 { display: flex; gap: 16px; justify-content: space-between; align-items: center; }
+header, footer { font-size: 15px; }
+header { padding-bottom: 20px; border-bottom: 1px solid #5b5453; }
+header span { display: flex; align-items: center; gap: 10px; }
+svg, h1 span { color: #ffbd58; }
+.title { margin: clamp(38px, 5.2vw, 82px) 0 clamp(30px, 4vw, 56px); align-items: end; }
+h1, h2 { font-family: Barlow, "Arial Narrow", sans-serif; line-height: 1; margin: 0; font-weight: 600; }
+h1 { font-size: clamp(4rem, 11.2vw, 9.5rem); letter-spacing: -.035em; line-height: .85; }
+p { margin: 0; }
+.title p { color: #d7cfd1; max-width: 27ch; font-size: clamp(18px, 1.7vw, 23px); }
+ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(14px, 2.7vw, 40px); }
+li a { display: block; text-decoration: none; }
+figure { position: relative; margin: 0; }
+img { width: 100%; display: block; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px; }
+figcaption { position: absolute; left: 12px; bottom: 12px; padding: 5px 8px; background: #100f13; font: 14px/1 monospace; border-radius: 3px; }
+h2 { margin: 17px 0 9px; font-size: clamp(26px, 3.1vw, 42px); gap: 6px; }
+li p { color: #d7cfd1; font-size: clamp(16px, 1.3vw, 18px); }
+h2 span { color: #ffbd58; font: 24px/1 system-ui; }
+li a:hover h2, a:focus-visible { color: #ffbd58; }
+a:focus-visible { outline: 3px solid #ffbd58; outline-offset: 6px; }
+footer { color: #c2b9b6; border-top: 1px solid #5b5453; margin-top: clamp(32px, 4.4vw, 78px); padding-top: 18px; flex-wrap: wrap; }
+#stage { position: fixed; inset: 0; display: grid; grid-template-rows: auto 1fr; }
+#stage nav { display: flex; align-items: center; gap: 18px; padding: 9px 16px; font-size: 16px; }
+#stage a { padding: 4px 0; color: #ffbd58; }
+iframe { border: 0; width: 100%; height: 100%; min-height: 0; }
+@media (max-width: 800px) {
+  main { width: min(90%, 540px); }
+  ol { grid-template-columns: 1fr; gap: 40px; }
+  img { aspect-ratio: 16/10; }
+  h2 { font-size: 34px; }
+  .title { display: block; }
+  .title p { max-width: 34ch; margin-top: 20px; }
+}
+</style>
+<main>
+  <header>
+    <span>
+      <svg width="27" height="27" viewBox="0 0 32 32" aria-hidden="true">
+        <path fill="currentColor" d="M16 0Q17 15 32 16Q17 17 16 32Q15 17 0 16Q15 15 16 0"/>
+        <circle cx="26" cy="5" r="2.5" fill="currentColor"/>
+      </svg>
+      victor ivanov
+    </span>
+    <a href="https://github.com/LLRHook/LLRHook/tree/master/lab">source code</a>
+  </header>
+  <div class="title">
+    <h1>after hours<span>.</span></h1>
+    <p>three little worlds i made to see what would happen.</p>
+  </div>
+  <ol>
+    <li><a href="burn/" data-scene="burn">
+      <figure><img src="../assets/lab/burn-still.webp" alt=""><figcaption>01</figcaption></figure>
+      <h2>burn after reading <span aria-hidden="true">↗</span></h2>
+      <p>write a letter. watch the fire find the ink.</p>
+    </a></li>
+    <li><a href="moths/" data-scene="moths">
+      <figure><img src="../assets/lab/moths-still.webp" alt=""><figcaption>02</figcaption></figure>
+      <h2>moths <span aria-hidden="true">↗</span></h2>
+      <p>you’re the lamp. hold still and 2,600 moths will spell your word.</p>
+    </a></li>
+    <li><a href="planet/" data-scene="planet">
+      <figure><img src="../assets/lab/planet-still.webp" alt=""><figcaption>03</figcaption></figure>
+      <h2>small planet <span aria-hidden="true">↗</span></h2>
+      <p>turn the planet, drop a meteor and read the local news.</p>
+    </a></li>
+  </ol>
+  <footer>
+    <span>the experiments run in your browser with WebGL2.</span>
+    <span>each one has a pause button.</span>
+  </footer>
+</main>
+</html>

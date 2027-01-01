@@ -4,14 +4,28 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>moths</title>
 <link rel="stylesheet" href="../lab.css">
-<canvas id="view" aria-label="Moths gathering around a lamp and settling into a word"></canvas>
-<input id="word" class="sr" aria-label="Word for the moths" maxlength="14" spellcheck="false" autocomplete="off">
-<p class="note">you are the lamp. move and they follow, hold still and they settle. type a word.</p>
+<main>
+<h1 class="sr">moths</h1>
+<canvas role="img" id="view" aria-label="Moths gathering around a lamp and settling into a word"></canvas>
+<section class="controls" aria-label="moth controls">
+  <p class="note">move the lamp. hold still to spell a word.</p>
+  <input id="word" aria-label="word for the moths" maxlength="14" spellcheck="false" autocomplete="off">
+  <button id="gather" class="primary">settle</button>
+  <button id="motion">pause</button>
+</section>
+<div class="fallback" hidden>
+  <p></p><img data-poster="../../assets/lab/moths-still.webp" alt="Moths gathering around a lamp and settling into a word">
+  <a href="../../assets/lab/moths.webp">watch the recorded version</a>
+</div>
+<noscript>turn on JavaScript to play, or <a href="../../assets/lab/moths-still.webp">see a still</a>.</noscript>
+</main>
 <script type="module">
-import { context, program, buffer, attribute, run, calm } from "../gl.js";
+import { context, surface, program, buffer, attribute, run, calm, typeInto } from "../gl.js";
 
 const view = document.getElementById("view"), word = document.getElementById("word");
 const gl = context(view, { alpha: false, antialias: true });
+if (gl) start();
+function start() {
 const COUNT = 2600, FLOATS = 8;
 word.value = "hello";
 
@@ -90,7 +104,7 @@ const moths = Array.from({ length: COUNT }, () => ({ x: 0, y: 0, vx: 0, vy: 0, t
   ring: 30 + 300 * Math.random() ** 1.5, spin: Math.random() < .62 ? 1 : -1, size: .75 + Math.random() * .6, kind: +(Math.random() < .45), tone: Math.random(), rest: (Math.random() - .5) * 1.3, wander: Math.random() * 99 }));
 
 function spell() {
-  const page = new OffscreenCanvas(Math.round(W), Math.round(H)), c = page.getContext("2d", { willReadFrequently: true });
+  const page = surface(Math.round(W), Math.round(H)), c = page.getContext("2d", { willReadFrequently: true });
   const text = word.value.trim();
   const homes = [];
   if (text) {
@@ -112,6 +126,18 @@ function spell() {
     }
   }
   moths.forEach((m, i) => { m.home = homes[i] ?? null; m.resting = false; });
+}
+
+// Show the completed word immediately for a still visit or a paused edit.
+function settle() {
+  lit = 1;
+  still = 4;
+  lamp.x = lamp.tx; lamp.y = lamp.ty; lamp.speed = 0;
+  for (const m of moths) {
+    if (!m.home) { m.x = -2 * unit; m.y = -2 * unit; continue; }
+    [m.x, m.y] = m.home;
+    m.resting = true; m.turn = m.rest; m.high = 0; m.vx = m.vy = 0;
+  }
 }
 
 function resize() {
@@ -186,9 +212,13 @@ function draw() {
   gl.uniform1f(wall.u.glow, lit * (.97 + .03 * Math.sin(clock * 31) * Math.sin(clock * 7)));
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+  const restScale = Math.min(1, W / (unit * 104));
   moths.forEach((m, i) => {
     const flap = m.resting ? .16 + .12 * Math.sin(m.beat) + (Math.sin(m.beat * .37 + m.wander) > .985 ? .8 : 0) : 1.15 * Math.abs(Math.sin(m.beat));
-    data.set([m.x, m.y, m.size, m.turn, flap, m.high, m.kind, m.tone], i * FLOATS);
+    const p = i * FLOATS;
+    const landing = m.resting ? 1 - (1 - m.high) * (1 - restScale) : 1;
+    data[p] = m.x; data[p + 1] = m.y; data[p + 2] = m.size * landing; data[p + 3] = m.turn;
+    data[p + 4] = flap; data[p + 5] = m.high; data[p + 6] = m.kind; data[p + 7] = m.tone;
   });
   gl.useProgram(moth.id);
   gl.bindBuffer(gl.ARRAY_BUFFER, mesh);
@@ -206,16 +236,37 @@ function draw() {
 }
 
 function move(x, y) { lamp.tx = x; lamp.ty = y; lastMove = clock; }
-view.addEventListener("pointermove", (e) => move(e.clientX, e.clientY));
-view.addEventListener("pointerdown", (e) => move(e.clientX, e.clientY));
-view.addEventListener("click", () => word.focus({ preventScroll: true }));     // after the press, or the browser takes focus back
-addEventListener("keydown", (e) => { if (e.key !== "Tab") word.focus({ preventScroll: true }); });
+function repaintWord() {
+  if (player.paused) settle();
+  player.paint();
+}
+view.addEventListener("pointermove", (e) => { if (!player.paused) move(e.clientX, e.clientY); });
+view.addEventListener("pointerdown", (e) => {
+  move(e.clientX, e.clientY);
+  if (player.paused) repaintWord();
+});
+addEventListener("keydown", (e) => {
+  if (e.target === word || e.ctrlKey || e.altKey || e.metaKey) return;
+  const direction = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!direction) return;
+  e.preventDefault();
+  move(Math.max(0, Math.min(W, lamp.tx + direction[0] * W / 12)),
+       Math.max(0, Math.min(H, lamp.ty + direction[1] * H / 12)));
+  if (player.paused) repaintWord();
+});
+typeInto(word);
 word.addEventListener("focus", () => word.select(), { once: true });
-word.addEventListener("input", spell);
-addEventListener("resize", resize);
+word.addEventListener("input", () => { spell(); repaintWord(); });
+document.getElementById("gather").addEventListener("click", () => {
+  move(W / 2, H * .45);
+  settle();
+  player.paint();
+});
+addEventListener("resize", () => { resize(); repaintWord(); });
 window.move = move;
-window.write = (text) => { word.value = text; spell(); };
+window.write = (text) => { word.value = text; spell(); repaintWord(); };
 resize();
-run(step, draw);
+const player = run(step, draw);
+if (player.paused) settle();
+}
 </script>
-</html>

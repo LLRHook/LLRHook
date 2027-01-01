@@ -5,17 +5,31 @@
 <title>small planet</title>
 <link rel="stylesheet" href="../lab.css">
 <style>
-#news { position: fixed; left: 24px; top: 20px; margin: 0; max-width: min(430px, calc(100vw - 48px)); font-size: 27px; line-height: 1.15; text-wrap: balance; text-shadow: 0 1px 10px #000; pointer-events: none; }
+#news { position: fixed; left: 24px; top: 20px; margin: 0; max-width: min(430px, calc(100vw - 48px)); font-size: clamp(19px, 4vw, 27px); line-height: 1.15; text-wrap: balance; background: #0c0a0fd9; padding: 8px 12px; border-radius: 12px; pointer-events: none; }
 #news small { display: block; font-size: 18px; color: #ffb52e; }
 </style>
-<canvas id="view" aria-label="A small planet with villages. Click it to drop a meteor."></canvas>
+<main>
+<h1 class="sr">small planet</h1>
+<canvas role="img" id="view" aria-label="A small planet with villages. Click it to drop a meteor."></canvas>
 <p id="news" aria-live="polite"></p>
-<p class="note">click to drop a meteor. drag to turn. they will rebuild.</p>
+<section class="controls" aria-label="planet controls">
+  <p class="note">drag or use the arrow keys to turn. tap a spot to hit it.</p>
+  <button id="drop" class="primary">drop a meteor</button>
+  <button id="motion">pause</button>
+</section>
+<div class="fallback" hidden>
+  <p></p><img data-poster="../../assets/lab/planet-still.webp" alt="A small planet with villages. Click it to drop a meteor.">
+  <a href="../../assets/lab/planet.webp">watch the recorded version</a>
+</div>
+<noscript>turn on JavaScript to play, or <a href="../../assets/lab/planet-still.webp">see a still</a>.</noscript>
+</main>
 <script type="module">
 import { context, program, buffer, attribute, run, calm } from "../gl.js";
 
 const view = document.getElementById("view"), news = document.getElementById("news");
 const gl = context(view, { alpha: false, antialias: true });
+if (gl) start();
+function start() {
 let seed = 41;
 const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
 const pick = (list) => list[Math.floor(rand() * list.length)];
@@ -97,7 +111,35 @@ const PROPS = {
   cloud: { mesh: sphere(1).flatMap((f) => { const n = unit(add(add(f[0], f[1]), f[2])); return f.flatMap((p) => [...p, ...n, 1, 1, 1, 0]); }), cap: 160 },
 };
 const PER = 12;
-for (const prop of Object.values(PROPS)) Object.assign(prop, { items: [], buf: buffer(gl, new Float32Array(prop.mesh)), at: buffer(gl, new Float32Array(prop.cap * PER), gl.DYNAMIC_DRAW), count: prop.mesh.length / LAND });
+for (const prop of Object.values(PROPS)) {
+  const data = new Float32Array(prop.cap * PER);
+  Object.assign(prop, { items: [], data, dirty: 0, buf: buffer(gl, new Float32Array(prop.mesh)),
+    at: buffer(gl, data, gl.DYNAMIC_DRAW), count: prop.mesh.length / LAND });
+}
+
+// Unchanged houses and trees keep their previous GPU records. After additions,
+// growth or compaction only the suffix starting at the first change needs a write.
+function prune(prop, keep) {
+  const before = prop.items.length;
+  prop.items = prop.items.filter(keep);
+  if (prop.items.length !== before) prop.dirty = 0;
+}
+
+function updateInstances(prop, cloud) {
+  const { data, items, dirty } = prop;
+  if (dirty >= items.length) return;
+  for (let i = dirty; i < items.length; i++) {
+    const o = items[i], k = i * PER;
+    const pop = o.grown < 1 ? Math.sin(o.grown * 1.9) * 1.06 : 1;
+    data[k] = o.at[0]; data[k + 1] = o.at[1]; data[k + 2] = o.at[2]; data[k + 3] = o.turn;
+    data[k + 4] = o.size * pop; data[k + 5] = 1 + o.h; data[k + 6] = cloud ? .62 : 1;
+    data[k + 7] = o.tint[0]; data[k + 8] = o.tint[1]; data[k + 9] = o.tint[2];
+    data[k + 10] = .55 + (i * 7 % 10) / 10;
+  }
+  const start = dirty * PER;
+  gl.bufferSubData(gl.ARRAY_BUFFER, start * data.BYTES_PER_ELEMENT, data, start, items.length * PER - start);
+  prop.dirty = items.length;
+}
 
 const villages = [];
 const NAMES = ["osk", "little fen", "marrow", "tull", "candlewick", "low harbour", "pell", "upper pell", "brindle", "saltby", "hob", "nettle", "gannet", "thrum"];
@@ -121,7 +163,7 @@ function build(v) {
   for (let tries = 0; tries < 24; tries++) {
     const at = unit(add(v.at, anywhere(), spread)), h = height(at);
     if (h < .012 || h > .14 || !free(at, .031)) continue;
-    PROPS.tree.items = PROPS.tree.items.filter((t) => dot(t.at, at) < Math.cos(.03));
+    prune(PROPS.tree, (t) => dot(t.at, at) < Math.cos(.03));
     const big = v.homes.length > 6 && v.homes.length % 9 === 0;
     const item = place(big ? "tower" : "house", at, big ? .021 : .0175 + rand() * .006, v.tint);
     if (item) v.homes.push(item);
@@ -155,7 +197,7 @@ function land_(at) {
   flash = 1;
   const lost = villages.filter((v) => { v.homes = v.homes.filter((o) => dot(o.at, at) < Math.cos(size * 1.25)); return !v.homes.length; });
   const hurt = villages.find((v) => !lost.includes(v) && dot(v.at, at) > Math.cos(size * 2.2));
-  for (const kind of ["house", "tower", "tree"]) PROPS[kind].items = PROPS[kind].items.filter((o) => dot(o.at, at) < Math.cos(size * 1.25));
+  for (const kind of ["house", "tower", "tree"]) prune(PROPS[kind], (o) => dot(o.at, at) < Math.cos(size * 1.25));
   lost.forEach((v) => villages.splice(villages.indexOf(v), 1));
   if (!wet) { craters.push(c); if (craters.length > 9) craters.shift(); sculpt(c); upload(); }
   for (let i = 0; i < 70; i++) { const out = unit(add(at, anywhere(), .9)); debris.push({ p: scale(at, 1.03), v: scale(out, .25 + rand() * .55), life: 1 + rand(), size: .006 + rand() * .012 }); }
@@ -244,7 +286,16 @@ function step(dt) {
   for (const v of villages) if ((v.clock -= dt) < 0) { v.clock = 2.5 + rand() * 6; if (v.homes.length < 46) build(v); }
   if (villages.length < 11 && rand() < dt * .10) settle(hush > 0);
   if (rand() < dt * 6 && PROPS.tree.items.length < 1900) plant();
-  for (const prop of Object.values(PROPS)) for (const o of prop.items) o.grown = Math.min(1, o.grown + dt * 1.4);
+  for (const prop of Object.values(PROPS)) {
+    for (let i = 0; i < prop.items.length; i++) {
+      const o = prop.items[i];
+      if (o.grown < 1) {
+        o.grown = Math.min(1, o.grown + dt * 1.4);
+        prop.dirty = Math.min(prop.dirty, i);
+      }
+    }
+  }
+  PROPS.cloud.dirty = 0;
   for (const o of PROPS.cloud.items) { const a = dt * .022, [x, y, z] = o.at; o.at = [x * Math.cos(a) + z * Math.sin(a), y, z * Math.cos(a) - x * Math.sin(a)]; }
   for (const c of craters) { const was = c.age; c.age += dt; if (was < 34 && c.age >= 34) { sculpt(c); upload(); } }
   for (const d of debris) { d.life -= dt; d.p = add(d.p, d.v, dt); d.v = add(d.v, unit(d.p), -.85 * dt); }
@@ -272,11 +323,10 @@ function draw() {
 
   common(things);
   for (const [kind, prop] of Object.entries(PROPS)) {
-    const list = new Float32Array(prop.items.length * PER);
-    prop.items.forEach((o, i) => { const pop = o.grown < 1 ? Math.sin(o.grown * 1.9) * 1.06 : 1; list.set([...o.at, o.turn, o.size * pop, 1 + o.h, kind === "cloud" ? .62 : 1, ...o.tint, .55 + (i * 7 % 10) / 10, 0], i * PER); });
     gl.bindBuffer(gl.ARRAY_BUFFER, prop.buf);
     attribute(gl, things, "pos", 3, LAND, 0); attribute(gl, things, "nor", 3, LAND, 3); attribute(gl, things, "col", 3, LAND, 6); attribute(gl, things, "win", 1, LAND, 9);
-    gl.bindBuffer(gl.ARRAY_BUFFER, prop.at); gl.bufferSubData(gl.ARRAY_BUFFER, 0, list);
+    gl.bindBuffer(gl.ARRAY_BUFFER, prop.at);
+    updateInstances(prop, kind === "cloud");
     attribute(gl, things, "at", 3, PER, 0, 1); attribute(gl, things, "pose", 4, PER, 3, 1); attribute(gl, things, "tint", 3, PER, 7, 1); attribute(gl, things, "lamp", 1, PER, 10, 1);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, prop.count, prop.items.length);
   }
@@ -294,15 +344,55 @@ function draw() {
   }
 }
 
+function impact(x, y) {
+  const at = under(x, y);
+  if (!at) return;
+  if (player.paused) {
+    meteor = null;
+    land_(at);
+    flash = 0;
+    player.paint();
+  } else drop(at);
+}
+function turn(dx, dy) {
+  yaw -= dx * .005;
+  pitch = Math.max(-1.2, Math.min(1.2, pitch + dy * .005));
+  camera();
+  player.paint();
+}
 let hold = null;
-view.addEventListener("pointerdown", (e) => { hold = { x: e.clientX, y: e.clientY, far: 0 }; view.setPointerCapture(e.pointerId); });
-view.addEventListener("pointermove", (e) => { if (!hold) return; const dx = e.clientX - hold.x, dy = e.clientY - hold.y; hold.far += Math.hypot(dx, dy); yaw -= dx * .005; push = -dx * .12; pitch = Math.max(-1.2, Math.min(1.2, pitch + dy * .005)); hold.x = e.clientX; hold.y = e.clientY; });
-view.addEventListener("pointerup", (e) => { if (hold && hold.far < 6) { const at = under(e.clientX, e.clientY); if (at) drop(at); } hold = null; });
+view.addEventListener("pointerdown", (e) => {
+  hold = { x: e.clientX, y: e.clientY, far: 0 };
+  view.setPointerCapture(e.pointerId);
+});
+view.addEventListener("pointermove", (e) => {
+  if (!hold) return;
+  const dx = e.clientX - hold.x, dy = e.clientY - hold.y;
+  hold.far += Math.hypot(dx, dy);
+  turn(dx, dy);
+  push = player.paused || calm ? 0 : -dx * .12;
+  hold.x = e.clientX; hold.y = e.clientY;
+});
+view.addEventListener("pointerup", (e) => {
+  if (hold && hold.far < 6) impact(e.clientX, e.clientY);
+  hold = null;
+});
+view.addEventListener("lostpointercapture", () => { hold = null; });
+addEventListener("keydown", (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  const delta = { ArrowLeft: [-30, 0], ArrowRight: [30, 0], ArrowUp: [0, -30], ArrowDown: [0, 30] }[e.key];
+  if (!delta) return;
+  e.preventDefault();
+  push = 0;
+  turn(...delta);
+});
+document.getElementById("drop").addEventListener("click", () => impact(innerWidth / 2, innerHeight / 2));
 window.meteorAt = (x, y) => { const at = under(x, y); if (at) drop(at); };
 yaw = Math.atan2(villages[0].at[0], villages[0].at[2]) - .25; pitch = Math.max(-.5, Math.min(.6, Math.asin(villages[0].at[1]) + .1));   // open on a village
 sun = dawn = yaw + 1.05;
 camera();
 say(`${villages.length} villages, no wars, one goat. a good start.`);
-run(step, draw);
+const player = run(step, draw);
+}
 </script>
 </html>

@@ -12,7 +12,7 @@ const readme = join(root, 'README.md');
 const assets = join(root, 'assets');
 const cards = process.argv[2] ? resolve(process.argv[2]) : assets;
 const widths = [320, 375, 520, 521, 768, 1012];
-const previews = ['towns', 'lab/burn', 'lab/moths', 'lab/planet'];
+const previews = ['lab/burn', 'lab/moths', 'lab/planet', 'towns'];
 const url = path => pathToFileURL(path).href;
 const shell = `<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; style-src 'unsafe-inline'">
@@ -36,16 +36,17 @@ for (const stem of previews) {
   // Stills contain the first full VP8 frame, without the WebP animation wrapper.
   const animation = readFileSync(join(assets, stem + '.webp'));
   const poster = readFileSync(join(assets, stem + '-still.webp'));
+  assert.ok(markdown.includes('](assets/' + stem + '.webp)'), stem + ' recording link');
   const frame = animation.indexOf('ANMF');
   assert.ok(frame >= 0 && poster.toString('ascii', 8, 16) === 'WEBPVP8 ', stem);
   assert.ok(poster.subarray(12).equals(animation.subarray(frame + 24,
     frame + 8 + animation.readUInt32LE(frame + 4))), stem + ' poster differs from frame 1');
 }
 
-async function checkImages(page, theme, reduced) {
+async function checkImages(page, theme) {
   const expected = [
     url(join(assets, 'hero.svg')),
-    ...previews.map(stem => url(join(assets, stem + (reduced ? '-still.webp' : '.webp')))),
+    ...previews.map(stem => url(join(assets, stem + '-still.webp'))),
     url(join(cards, 'usage-' + theme + '.svg')),
   ];
   await page.setContent(shell + images);
@@ -116,7 +117,7 @@ async function main() {
       for (const reducedMotion of ['reduce', 'no-preference']) {
         const reduced = reducedMotion === 'reduce';
         await page.emulateMedia({ colorScheme: theme, reducedMotion });
-        await checkImages(page, theme, reduced);
+        await checkImages(page, theme);
         const measurements = [];
         for (const name of files) {
           const isCard = name.startsWith('usage-');

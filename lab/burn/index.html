@@ -4,11 +4,27 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>burn after reading</title>
 <link rel="stylesheet" href="../lab.css">
-<canvas id="view" aria-label="A letter you can set on fire"></canvas>
-<textarea id="words" class="sr" aria-label="Letter text" spellcheck="false"></textarea>
-<p class="note">click to strike a match. type to write your own letter.</p>
+<main>
+<h1 class="sr">burn after reading</h1>
+<canvas role="img" id="view" aria-label="A letter you can set on fire"></canvas>
+<section class="controls" aria-label="letter controls">
+  <p class="note">type a letter. tap the paper to light it.</p>
+  <details id="editor">
+    <summary>write</summary>
+    <textarea id="words" aria-label="letter text" maxlength="5000" spellcheck="false"></textarea>
+  </details>
+  <button id="light" class="primary">light it</button>
+  <button id="reset">reset</button>
+  <button id="motion">pause</button>
+</section>
+<div class="fallback" hidden>
+  <p></p><img data-poster="../../assets/lab/burn-still.webp" alt="A letter you can set on fire">
+  <a href="../../assets/lab/burn.webp">watch the recorded version</a>
+</div>
+<noscript>turn on JavaScript to play, or <a href="../../assets/lab/burn-still.webp">see a still</a>.</noscript>
+</main>
 <script type="module">
-import { context, program, buffer, attribute, run } from "../gl.js";
+import { context, surface, program, buffer, attribute, run, typeInto, unavailable } from "../gl.js";
 
 const LETTER = `dear legacy codebase,
 
@@ -25,7 +41,12 @@ yours until the next deploy`;
 
 const view = document.getElementById("view"), words = document.getElementById("words");
 const gl = context(view, { alpha: false, antialias: false });
-gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float");
+if (gl) start();
+function start() {
+if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float")) {
+  unavailable("a floating-point colour buffer");
+  return;
+}
 words.value = LETTER;
 
 const QUAD = "in vec2 p; out vec2 uv; void main(){ uv = p * .5 + .5; gl_Position = vec4(p, 0, 1); }";
@@ -101,7 +122,7 @@ void main(){
 }`);
 
 const quad = buffer(gl, new Float32Array([-1, -1, 3, -1, -1, 3]));
-let W, H, state, flame, page, rect, clock = 0, spent = 0, match = [0, 0, 0];
+let W, H, state, flame, page, rect, mask, pristine = false, clock = 0, spent = 0, match = [0, 0, 0];
 
 function target(w, h, mips) {
   const make = () => {
@@ -118,11 +139,20 @@ function target(w, h, mips) {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
     return { tex, fbo };
   };
-  return { read: make(), write: make(), swap() { [this.read, this.write] = [this.write, this.read]; } };
+  return {
+    read: make(), write: make(),
+    swap() { [this.read, this.write] = [this.write, this.read]; },
+    dispose() {
+      for (const side of [this.read, this.write]) {
+        gl.deleteFramebuffer(side.fbo);
+        gl.deleteTexture(side.tex);
+      }
+    },
+  };
 }
 
 function drawPage() {
-  const sheet = new OffscreenCanvas(view.width, view.height), c = sheet.getContext("2d");
+  const sheet = surface(view.width, view.height), c = sheet.getContext("2d");
   const s = Math.min(view.width / 900, view.height / 860), w = 640 * s, h = 760 * s;
   rect = { x: (view.width - w) / 2, y: (view.height - h) / 2 - 8 * s, w, h };
   c.translate(view.width / 2, view.height / 2 - 8 * s);
@@ -142,8 +172,7 @@ function drawPage() {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 }
 
-function freshSheet() {
-  drawPage();
+function paperMask() {
   const data = new Float32Array(W * H * 4);
   const scale = W / view.width, turn = -0.018, cx = view.width / 2, cy = rect.y + rect.h / 2;
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
@@ -151,22 +180,42 @@ function freshSheet() {
     const u = dx * Math.cos(turn) + dy * Math.sin(turn), v = -dx * Math.sin(turn) + dy * Math.cos(turn);
     data[(y * W + x) * 4 + 1] = Math.abs(u) < rect.w / 2 && Math.abs(v) < rect.h / 2 ? 1 : 0;
   }
+  return data;
+}
+
+function freshSheet() {
+  drawPage();
+  // Ink changes only the page. Reuse the paper mask until the canvas changes.
+  if (!mask) mask = paperMask();
+  else if (pristine && !spent) return;
+  if (spent) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, flame.read.fbo);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+  match[2] = 0;
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
   gl.bindTexture(gl.TEXTURE_2D, state.read.tex);
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H, gl.RGBA, gl.FLOAT, data);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H, gl.RGBA, gl.FLOAT, mask);
   spent = 0;
+  pristine = true;
 }
 
 function resize() {
   const ratio = Math.min(devicePixelRatio, 2);
-  view.width = innerWidth * ratio; view.height = innerHeight * ratio;
+  const width = Math.max(1, Math.round(innerWidth * ratio)), height = Math.max(1, Math.round(innerHeight * ratio));
+  if (state && width === view.width && height === view.height) return;
+  state?.dispose();
+  flame?.dispose();
+  mask = null;
+  view.width = width; view.height = height;
   const scale = Math.min(1, 900 / Math.max(view.width, view.height));
-  W = Math.round(view.width * scale); H = Math.round(view.height * scale);
+  W = Math.max(1, Math.round(view.width * scale)); H = Math.max(1, Math.round(view.height * scale));
   state = target(W, H); flame = target(W, H, true); page ??= gl.createTexture();
   freshSheet();
 }
 
-function pass(prog, to, w, h, textures, extra = {}) {
+function pass(prog, to, w, h, textures) {
   gl.useProgram(prog.id);
   gl.bindFramebuffer(gl.FRAMEBUFFER, to);
   gl.viewport(0, 0, w, h);
@@ -186,12 +235,14 @@ function pass(prog, to, w, h, textures, extra = {}) {
 function strike(x, y) {
   match = [x / innerWidth, 1 - y / innerHeight, 1];
   if (!spent) spent = 0.001;
+  player.play();
 }
 
 function step(dt) {
   clock += dt;
   if (spent) spent += dt;
-  if (spent > 21) freshSheet();
+  if (spent > 21) { freshSheet(); return; }
+  pristine = false;
   for (let i = 0; i < 2; i++) {
     pass(burnStep, state.write.fbo, W, H, { state: state.read.tex, page });
     state.swap();
@@ -208,14 +259,29 @@ function draw() {
   pass(paint, null, view.width, view.height, { state: state.read.tex, flame: flame.read.tex, page });
 }
 
+const editor = document.getElementById("editor");
 addEventListener("resize", resize);
-view.addEventListener("pointerdown", (e) => strike(e.clientX, e.clientY));
-view.addEventListener("click", () => words.focus({ preventScroll: true }));    // after the press, or the browser takes focus back
-view.addEventListener("pointermove", (e) => { if (e.buttons) strike(e.clientX, e.clientY); });
-addEventListener("keydown", (e) => { if (e.key !== "Tab") words.focus({ preventScroll: true }); });
-words.addEventListener("input", freshSheet);
+view.addEventListener("pointerdown", (e) => {
+  if (editor.open) { editor.open = false; return; }
+  strike(e.clientX, e.clientY);
+});
+view.addEventListener("pointermove", (e) => { if (e.buttons && spent) strike(e.clientX, e.clientY); });
+typeInto(words, () => { editor.open = true; });
+editor.addEventListener("toggle", () => { if (editor.open) words.focus({ preventScroll: true }); });
+words.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { editor.open = false; editor.querySelector("summary").focus(); }
+});
+words.addEventListener("input", () => { freshSheet(); player.paint(); });
+document.getElementById("light").addEventListener("click", () => {
+  editor.open = false;
+  strike(innerWidth / 2, innerHeight / 2);
+});
+document.getElementById("reset").addEventListener("click", () => {
+  freshSheet();
+  player.paint();
+});
 window.strike = strike;
 resize();
-run(step, draw);
+const player = run(step, draw, () => spent > 0);
+}
 </script>
-</html>
